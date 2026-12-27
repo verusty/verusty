@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "aarch64-paging"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33031af061bdc70425bc55be120e6ac1801d5613aeb84906a282febadf72176e"
+dependencies = [
+ "bitflags",
+ "thiserror",
+]
+
+[[package]]
 name = "aarch64-rt"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -86,6 +96,17 @@ name = "convert_case"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
+
+[[package]]
+name = "dtoolkit"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fafc9212e876dc19fa61f93879d641fe1397bbbc48fbdeb37cf50bddf24098c5"
+dependencies = [
+ "thiserror",
+ "zerocopy",
+ "zerocopy-derive",
+]
 
 [[package]]
 name = "equivalent"
@@ -187,6 +208,12 @@ checksum = "597fda855abe96a6a39b2beeca3ee15de3a73c8ed3ff3432778fd2f1db400fcd"
 dependencies = [
  "thiserror",
 ]
+
+[[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
 
 [[package]]
 name = "syn"
@@ -305,8 +332,20 @@ dependencies = [
 name = "verusty"
 version = "0.1.0"
 dependencies = [
+ "aarch64-paging",
  "arm-pl011-uart",
  "arm-sysregs",
+ "dtoolkit",
+ "spin",
+ "verusty-adapter",
+]
+
+[[package]]
+name = "verusty-adapter"
+version = "0.1.0"
+dependencies = [
+ "verusty-core",
+ "vstd",
 ]
 
 [[package]]

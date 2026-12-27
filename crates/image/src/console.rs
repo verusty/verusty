@@ -1,24 +1,44 @@
 //! The secure console: a PL011 that TF-A leaves to us.
 //!
-//! There is no lock. With the MMU off, all data accesses are to device memory, where exclusive and
-//! atomic instructions are not guaranteed to work. Two cores that print at once mix their characters, and nothing
-//! else goes wrong.
+//! One core prints at a time. There are two exceptions. While the MMU is off, exclusive and atomic
+//! instructions are not guaranteed to work, but then only one core runs. And a core that waits for too long prints
+//! all the same, since the one that has the lock may have failed, perhaps this very core. Then two cores can mix their
+//! characters, and nothing else goes wrong.
 
 use arm_pl011_uart::{
     DataBits, Interrupts, LineConfig, PL011Registers, Parity, StopBits, Uart, UniqueMmioPointer,
 };
 use core::fmt::{self, Write};
 use core::ptr::NonNull;
+use spin::mutex::{SpinMutex, SpinMutexGuard};
 
 /// UART 1 of QEMU virt, which is secure when the machine has `secure=on`.
-const BASE: NonNull<PL011Registers> = NonNull::new(0x0904_0000 as *mut PL011Registers).unwrap();
+pub const BASE: NonNull<PL011Registers> = NonNull::new(0x0904_0000 as *mut PL011Registers).unwrap();
 const CLOCK: u32 = 24_000_000;
 const BAUD_RATE: u32 = 115_200;
+
+static LOCK: SpinMutex<()> = SpinMutex::new(());
+/// Far longer than all cores need to print a few lines each.
+const PATIENCE: u32 = 50_000_000;
+
+fn lock() -> Option<SpinMutexGuard<'static, ()>> {
+    if !crate::arch::mmu_is_on() {
+        return None;
+    }
+    for _ in 0..PATIENCE {
+        let guard = LOCK.try_lock();
+        if guard.is_some() {
+            return guard;
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
 
 /// Made anew for each use, so that a panic can print whatever this or another core was doing.
 fn uart() -> Uart<'static> {
     // SAFETY: the device is there on this platform, and no Rust object lies in its range. The crate also asks
-    // for the only pointer to it, which we cannot promise: another core may print at the same time.
+    // for the only pointer to it. The lock gives that, but for the failures that the top of this file names.
     // It does nothing with the pointer but single loads and stores of device registers, in assembly,
     // so this mixes characters and harms no memory.
     Uart::new(unsafe { UniqueMmioPointer::new(BASE) })
@@ -63,6 +83,7 @@ impl Write for Console {
 }
 
 pub fn print_line(args: fmt::Arguments) {
+    let _guard = lock();
     let mut console = Console(uart());
     // `Console` itself never fails, and a failing `Display` leaves only a line cut short.
     let _ = console.write_fmt(args);

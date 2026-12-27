@@ -12,8 +12,12 @@ test = false
 bench = false
 
 [dependencies]
+aarch64-paging.workspace = true
 arm-pl011-uart.workspace = true
 arm-sysregs.workspace = true
+dtoolkit.workspace = true
+spin.workspace = true
+verusty-adapter.workspace = true
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

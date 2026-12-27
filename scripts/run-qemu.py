@@ -2,7 +2,8 @@
 """Boot TF-A, a BL32, U-Boot and Linux in QEMU, and check what appears on the two consoles.
 
   run-qemu.py ELF                Verusty, from its ELF file
-  run-qemu.py ELF --power-cycle  the same, and then each core off and on, a reboot and a power-off
+  run-qemu.py ELF --rebind       the same, and then takes Linux's driver away from us and gives it back, many times
+  run-qemu.py ELF --power-cycle  the same with two cores, each off and on, a reboot and a power-off
   run-qemu.py --optee            the OP-TEE of the pinned boot images, as a control
   run-qemu.py ELF --bl33 FILE    another program in place of U-Boot and Linux
   run-qemu.py --self-test        checks how this script judges the consoles; needs no QEMU
@@ -42,6 +43,8 @@ FAILURES = [
     ("normal", "Kernel panic"),
     ("normal", '" handler, esr'),  # an exception in U-Boot
     ("normal", "failed to come online"),  # Linux goes on without the core
+    ("normal", "Call trace:"),  # any warning of Linux that it thinks serious
+    ("normal", "unregister shm"),  # Linux's TEE driver could not take shared memory back
     ("secure", "verusty: panic"),
     ("secure", "verusty: exception"),
     ("secure", "verusty: unexpected"),
@@ -50,8 +53,31 @@ FAILURES = [
 ]
 # TF-A says one of these on the normal console. Then it panics on purpose, to wait for the machine to stop.
 GOODBYES = (b"QEMU System Power off: with GPIO", b"QEMU System Reset: with GPIO")
+# What Linux's driver says once it has found /firmware/optee, and when it has accepted us. Each once in a boot.
+PROBE = "optee: probing for conduit method"
+READY = "optee: initialized driver"
+# Linux has found our memory in the device tree, and maps it nowhere. Also once in a boot. Nothing else would show if
+# this were missing, since on QEMU that range is no memory for Linux anyway.
+RESERVED = "OF: reserved mem: 0x000000000e100000..0x000000000effffff (15360 KiB) nomap non-reusable verusty@e100000"
+# Verusty has compared its page tables with what they should be, and measured its stack.
+CHECKED = "verusty: checked: "
 # Once in each boot on the secure console. The panic of the boot before may stand in front, on the same line.
 START = re.compile(rb"Verusty \d|OP-TEE version:")
+
+# Unbinds Linux's driver and binds it again. Each time it registers memory and has to unregister it. If one of these
+# registrations stayed, a later one would be refused: for its cookie, which Linux uses again, or because all 64 are in
+# use. The driver says "initialized" even then, since it takes any failure to open its first session as "no such TA".
+# So each time a client of libteec opens a session, for which memory is registered as well. It has to hear from us
+# (origin 3) that there is no such TA. An unbind waits until nobody uses /dev/teepriv0, so tee-supplicant has to go
+# first. Of the kernel's messages only warnings and errors are shown meanwhile, so that many "initialized driver" do
+# not look like boots.
+REBINDS = 70
+REBIND = (f"dmesg -n 5; killall -q tee-supplicant; cd /sys/bus/platform/drivers/optee; n=0; for i in $(seq {REBINDS}); do "
+          "echo firmware:optee > unbind && [ ! -e /dev/tee0 ] && echo firmware:optee > bind && "
+          "optee_example_hello_world 2>&1 | grep -q 'failed with code 0xffff0008 origin 0x3$' && n=$((n+1)); done; "
+          "dmesg -n 7; echo rebound=$n")
+REBOUND = f"rebound={REBINDS}\r\n"
+REBIND_INPUTS = [("login:", "root"), ("# ", REBIND)]
 
 # What to do on the normal console for --power-cycle: (text to wait for, line to type). The shell echoes each
 # line, so what we wait for must not stand in it.
@@ -60,23 +86,28 @@ SWITCH = "echo {} > /sys/devices/system/cpu/cpu{}/online; " + CORES
 POWER_CYCLE_INPUTS = [
     ("login:", "root"),
     ("# ", SWITCH.format(0, 1)),
-    ("cores=0\r\n", SWITCH.format(1, 1)),
+    ("cores=0\r\n", REBIND),
+    (REBOUND, SWITCH.format(1, 1)),
     ("cores=0-1\r\n", SWITCH.format(0, 0)),
-    ("cores=1\r\n", SWITCH.format(1, 0)),
+    ("cores=1\r\n", REBIND),
+    (REBOUND, SWITCH.format(1, 0)),
     ("cores=0-1\r\n", "reboot"),
     ("login:", "root"),
     ("# ", CORES),
-    ("cores=0-1\r\n", "poweroff"),
+    ("cores=0-1\r\n", REBIND),
+    (REBOUND, "poweroff"),
 ]
 # All that Verusty may say meanwhile, in this order.
-BOOT = [r"Verusty \d+\.\d+\.\d+, (debug|release) build", "verusty: core 0x0 ready, handing over to TF-A",
-        "verusty: core 0x1 on"]
+BOOT = [r"Verusty \d+\.\d+\.\d+, (debug|release) build",
+        CHECKED + r"\d+ pages mapped as planned, \d+ of 32768 bytes of the stack used",
+        "verusty: core 0x0 ready, handing over to TF-A",
+        "verusty: core 0x1 on, number 1"]
 POWER_CYCLE_REPORT = [
     *BOOT,
     "verusty: core 0x1 off",
-    "verusty: core 0x1 on",
+    "verusty: core 0x1 on, number 1",
     "verusty: core 0x0 off",
-    "verusty: core 0x0 on",
+    "verusty: core 0x0 on, number 0",
     "verusty: system reset",
     *BOOT,
     "verusty: system off",
@@ -96,46 +127,57 @@ def parse_args():
     parser.add_argument("--optee", action="store_true", help="run the pinned OP-TEE instead")
     parser.add_argument("--bl33", metavar="FILE", help="raw image to run in place of U-Boot, loaded at 0x60000000")
     parser.add_argument("--smp", type=int, metavar="N", help="number of cores (default 1)")
+    parser.add_argument("--rebind", action="store_true",
+                        help=f"unbind Linux's optee driver and bind it again, {REBINDS} times. Each time a "
+                        "client of libteec has to be told that there is no such TA")
     parser.add_argument("--power-cycle", action="store_true",
                         help="with two cores: switch each off and on, reboot, and power off. QEMU has to end by "
-                        "itself, and Verusty must report exactly these events. Implies --dirty")
+                        "itself, and Verusty must report exactly these events. The driver is unbound and bound as with "
+                        "--rebind: on each core alone, and with both after the reboot. Implies --dirty")
     parser.add_argument("--dirty", action="store_true",
                         help="fill the memory that Verusty has to clear with 0xff, see mkimage.py")
     parser.add_argument("--timeout", type=float, default=180, metavar="S", help="time limit in seconds (default 180)")
     parser.add_argument("--expect", type=console_text, action="append", metavar="CONSOLE:TEXT",
                         help="text that must appear on the console `normal` or `secure`; may be repeated. "
-                        "Default: that Linux has brought up all cores, normal:login:, and for Verusty secure:Verusty")
+                        "Default: that Linux has brought up all cores and initialised its optee driver, normal:login:, and for "
+                        "Verusty its version and its check of itself, on the secure console")
     parser.add_argument("--fail", type=console_text, action="append", default=[], metavar="CONSOLE:TEXT",
                         help="text that must not appear, besides the known reports of crashes; may be repeated")
     parser.add_argument("--type", nargs=2, action="append", default=[], metavar=("TEXT", "LINE"), dest="inputs",
                         help="once TEXT appears on the normal console, type LINE; may be repeated, in order")
     parser.add_argument("--settle", type=float, default=1, metavar="S",
                         help="watch for failures this long after the last expected text (default 1)")
-    parser.add_argument("--optee-node", action="store_true",
-                        help="put the node /firmware/optee into the device tree, so that Linux probes its driver. "
-                        "OP-TEE adds the node itself while it boots")
     parser.add_argument("--stack", default=os.environ.get("VERUSTY_STACK"), metavar="FOLDER",
                         help="pinned boot images (default $VERUSTY_STACK)")
     parser.add_argument("--logs", metavar="FOLDER", help="keep both consoles and QEMU's messages there")
     parser.add_argument("--show", action="store_true", help="copy the normal console to the terminal")
     args = parser.parse_args()
+    if args.power_cycle or args.rebind:
+        # Not for the control: with it, Linux can wait for more than 30 s in its own shutdown code, and when it
+        # unbinds the driver.
+        if args.optee or args.bl33 or args.inputs or args.expect:
+            parser.error("--power-cycle and --rebind are for Verusty only, and fix program, input and expected texts")
+        args.inputs = REBIND_INPUTS
     if args.power_cycle:
-        # Not for the control: with it, Linux can wait for more than 30 s in its own shutdown code.
-        if args.optee or args.bl33 or args.smp or args.inputs or args.expect:
-            parser.error("--power-cycle is for Verusty only, and fixes program, cores, input and expected texts")
+        if args.smp or args.rebind:
+            parser.error("--power-cycle always has two cores, and does what --rebind does")
         args.smp = 2
         args.dirty = True
         args.inputs = POWER_CYCLE_INPUTS
     args.smp = args.smp or 1
+    # Looked at when all texts have appeared. A caller with own texts may stop before the probe.
+    args.boots = 0 if args.bl33 or args.expect is not None else 2 if args.power_cycle else 1
     if bool(args.elf) == args.optee:
         parser.error("give either an ELF file or --optee")
     if not args.stack:
         parser.error("source scripts/env.sh, or give --stack")
     if args.expect is None:
-        args.expect = [] if args.optee else [("secure", "Verusty")]
+        args.expect = [] if args.optee else [("secure", "Verusty"), ("secure", CHECKED)]
         if not args.bl33:
             cores = f"{args.smp} CPU{'s' if args.smp > 1 else ''}"
-            args.expect += [("normal", f"Brought up 1 node, {cores}"), ("normal", "login:")]
+            args.expect += [("normal", f"Brought up 1 node, {cores}"), ("normal", READY), ("normal", "login:")]
+        if args.rebind:
+            args.expect.append(("normal", REBOUND))
     return args
 
 
@@ -175,60 +217,22 @@ def make_run_folder(run, args):
             write_uimage(run / source, run / target, name, kind, compression, address)
 
 
-def add_optee_node(dtb):
-    """The device tree with /firmware/optee added as the last child of the root."""
-    begin, end, prop, tree_end = 1, 2, 3, 9
-    fields = list(struct.unpack_from(">10I", dtb))
-    if fields[0] != 0xD00DFEED:
-        raise mkimage.ImageError("QEMU wrote no device tree")
-    struct_at, strings_at, strings_size, struct_size = fields[2], fields[3], fields[8], fields[9]
-    tree = dtb[struct_at:struct_at + struct_size]
-    strings = dtb[strings_at:strings_at + strings_size]
-    if b"firmware\0" in tree or tree[-8:] != struct.pack(">II", end, tree_end):
-        raise mkimage.ImageError("unexpected device tree")
-
-    def node(name, *content):
-        name = name.encode() + b"\0"
-        return struct.pack(">I", begin) + name.ljust(-(-len(name) // 4) * 4, b"\0") + b"".join(content) + struct.pack(">I", end)
-
-    def string_property(name, value):
-        nonlocal strings
-        at = len(strings)
-        strings += name.encode() + b"\0"
-        value = value.encode() + b"\0"
-        return struct.pack(">III", prop, len(value), at) + value.ljust(-(-len(value) // 4) * 4, b"\0")
-
-    optee = node("optee", string_property("compatible", "linaro,optee-tz"), string_property("method", "smc"))
-    tree = tree[:-8] + node("firmware", optee) + tree[-8:]
-    # The header and the list of reserved memory stay in front, then the tree, then the strings.
-    front = min(struct_at, strings_at)
-    fields[1] = front + len(tree) + len(strings)
-    fields[2], fields[3], fields[8], fields[9] = front, front + len(tree), len(strings), len(tree)
-    return struct.pack(">10I", *fields) + dtb[40:front] + tree + strings
-
-
 def die_with_parent():
     """In the child: ask Linux to kill it when this script dies, even by SIGKILL."""
     PR_SET_PDEATHSIG = 1
     ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
-def qemu_command(args, machine=MACHINE):
+def qemu_command(args):
     return ["qemu-system-aarch64", "-nographic", "-smp", str(args.smp), "-cpu", "max,sme=off,pauth-impdef=on",
             "-d", "unimp", "-semihosting-config", "enable=on,target=native", "-m", "1057", "-bios", "bl1.bin",
             "-initrd", "rootfs.cpio.gz", "-kernel", "Image",
-            "-append", "console=ttyAMA0,38400 keep_bootcon root=/dev/vda2 ", "-machine", machine]
+            "-append", "console=ttyAMA0,38400 keep_bootcon root=/dev/vda2 ", "-machine", MACHINE]
 
 
 class Guest:
     def __init__(self, run, args):
         command = qemu_command(args)
-        if args.optee_node:
-            subprocess.run(qemu_command(args, MACHINE + ",dumpdtb=plain.dtb"), cwd=run, check=True, timeout=30,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           preexec_fn=die_with_parent)
-            (run / "optee.dtb").write_bytes(add_optee_node((run / "plain.dtb").read_bytes()))
-            command += ["-dtb", "optee.dtb"]
         command += ["-serial", "mon:stdio", "-serial", "file:secure.log"]
         self.secure_log = run / "secure.log"
         self.normal = bytearray()
@@ -302,6 +306,17 @@ def wrong_report(secure):
     return None
 
 
+def wrong_boots(normal, boots, verusty):
+    """What Linux did wrongly in this many boots, or None. In each it probes its driver once. With Verusty it also
+    has to find the reserved memory."""
+    probed, ready, reserved = (normal.count(text.encode()) for text in (PROBE, READY, RESERVED))
+    if probed != boots or ready != boots:
+        return f"in {boots} boots Linux probed its optee driver {probed} times and initialised it {ready} times"
+    if verusty and reserved != boots:
+        return f"in {boots} boots Linux found our reserved memory {reserved} times"
+    return None
+
+
 def watch(guest, args):
     """None if all went well, else what went wrong."""
     start = time.monotonic()
@@ -351,6 +366,14 @@ def watch(guest, args):
             return f"time limit of {args.timeout:g} s, still waiting for {waiting}"
 
 
+def judge_boots(guest, args):
+    """At the end of `watch`, if all else went well."""
+    problem = wrong_boots(guest.text("normal"), args.boots, not args.optee) if args.boots else None
+    if args.boots and not problem:
+        print(f"run-qemu: in each of {args.boots} boots: {READY!r}")
+    return problem
+
+
 def self_test():
     """Feeds consoles to the functions that judge them."""
     verusty, optee = b"Verusty 0.1.0, debug build\r\n", b"I/TC: OP-TEE version: 4\r\n"
@@ -378,12 +401,26 @@ def self_test():
             bad.append(text)
 
     version = "Verusty 0.1.0, debug build"
-    lines = [version if line == BOOT[0] else line for line in POWER_CYCLE_REPORT]
+    checked = CHECKED + "501 pages mapped as planned, 9000 of 32768 bytes of the stack used"
+    lines = [{BOOT[0]: version, BOOT[1]: checked}.get(line, line) for line in POWER_CYCLE_REPORT]
     if wrong_report("\r\n".join(lines).encode()):
         bad.append("the good report was refused")
     broken = [lines[:n] + lines[n + 1:] for n in range(len(lines))]
     broken += [lines[:n] + ["verusty: x"] + lines[n:] for n in range(len(lines) + 1)]
     bad += [f"broken report {n}" for n, report in enumerate(broken) if not wrong_report("\r\n".join(report).encode())]
+    probe, ready, found = PROBE.encode(), READY.encode(), RESERVED.encode()
+    for normal, boots, good in [
+            (probe + ready, 1, True), (probe + b"optee: api uid mismatch", 1, False), (probe, 1, False), (b"", 1, False),
+            (ready, 1, False), ((probe + ready) * 2, 2, True), (probe + ready, 2, False),
+            (probe + ready + probe, 2, False), ((probe + ready) * 3, 2, False)]:
+        if (wrong_boots(normal, boots, False) is None) != good or (wrong_boots(found * boots + normal, boots, True) is None) != good:
+            bad.append(f"driver {normal}, {boots} boots")
+        if not wrong_boots(normal, boots, True) or not wrong_boots(found * (boots + 1) + normal, boots, True):
+            bad.append(f"reserved memory {normal}, {boots} boots")
+    # The shell echoes what we type, and that must not look like an answer.
+    typed = [line for _, line in POWER_CYCLE_INPUTS + REBIND_INPUTS]
+    bad += [f"{line!r} is its own answer" for line in typed for text, _ in POWER_CYCLE_INPUTS[2:]
+            if text.strip() in line and text != "login:"]
     for name in bad:
         print(f"run-qemu: self-test: wrong verdict: {name}")
     print(f"run-qemu: self-test {'FAILED' if bad else 'passed'}")
@@ -411,7 +448,7 @@ def main():
             print(f"run-qemu: {error}", file=sys.stderr)
             return 2
         try:
-            problem = watch(guest, args)
+            problem = watch(guest, args) or judge_boots(guest, args)
         finally:
             guest.kill()
             if args.logs:

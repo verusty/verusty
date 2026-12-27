@@ -14,3 +14,7 @@ verify = true
 [lints.rust]
 unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)", "cfg(verus_only)"] }
+
+# Verus knows plain arithmetic and `match` better than what these suggest.
+[lints.clippy]
+question_mark = "allow"

@@ -1,12 +1,18 @@
 //! The state of this core, and the few instructions that no crate has for us.
 
 use core::arch::asm;
+use core::ops::Range;
 
-use arm_sysregs::el0::accessors::read_currentel;
+use arm_sysregs::el0::accessors::{read_ctr_el0, read_currentel};
 use arm_sysregs::el1::accessors::{
-    read_icc_iar1_el1, read_mpidr_el1, read_tpidr_el1, write_icc_eoir1_el1, write_tpidr_el1,
+    read_icc_iar1_el1, read_mpidr_el1, read_sctlr_el1, read_tcr_el1, read_tpidr_el1,
+    write_icc_eoir1_el1, write_tcr_el1, write_tpidr_el1, write_ttbr1_el1,
 };
-use arm_sysregs::el1::registers::{IccEoir1El1, TpidrEl1};
+use arm_sysregs::el1::registers::{IccEoir1El1, SctlrEl1, TcrEl1, TpidrEl1, Ttbr1El1};
+use verusty_adapter::config::PAGE_WORDS;
+use verusty_adapter::window::WINDOW;
+
+use crate::CORES;
 
 pub fn exception_level() -> u8 {
     read_currentel().el()
@@ -15,6 +21,86 @@ pub fn exception_level() -> u8 {
 /// The affinity fields of this core, as TF-A and Linux name it.
 pub fn core_id() -> u64 {
     read_mpidr_el1().bits() & 0xff_00ff_ffff
+}
+
+/// The number of this core, below `CORES`, computed as `set_stack` in entry.S does for the stack.
+pub fn core_number() -> usize {
+    let id = core_id() as usize;
+    let number = (id >> 8 & 0xff) * 16 + (id & 0xff);
+    // `set_stack` has stopped all others.
+    assert!(number < CORES);
+    number
+}
+
+pub fn mmu_is_on() -> bool {
+    read_sctlr_el1().contains(SctlrEl1::M)
+}
+
+/// Switches on the MMU and the caches of the first core.
+///
+/// # Safety
+///
+/// The MMU is off, no other core runs, and `memory::TABLES` maps all that this core uses, each at its address.
+pub unsafe fn first_mmu_on() {
+    extern "C" {
+        fn first_mmu_on();
+    }
+    // SAFETY: it changes only registers that a call may change. The caller promises the rest.
+    unsafe { first_mmu_on() }
+}
+
+/// Gives this core the upper half of the address space, where the window lies.
+///
+/// # Safety
+///
+/// `root` is the root of page tables that stay there for good, and that only the adapter writes.
+pub unsafe fn use_window(root: *const [u64; PAGE_WORDS]) {
+    // The upper half is off here, so nothing of it can be in the TLB.
+    // SAFETY: the caller promises that the tables are good.
+    unsafe { write_ttbr1_el1(Ttbr1El1::from_bits_retain(root as u64)) };
+    // SAFETY: a barrier. The register must hold the new table before the hardware may walk it.
+    unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+    // SAFETY: changes nothing but the switch for the upper half.
+    unsafe { write_tcr_el1(read_tcr_el1() - TcrEl1::EPD1) };
+    // SAFETY: a barrier.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
+}
+
+/// Makes the page tables of the window as they are now visible to the hardware, and removes the window
+/// from the TLBs of all cores.
+pub fn sync_window() {
+    // Bits 0 to 43 are the number of the page. The upper ones, all 0, give no hint of a level.
+    let page = WINDOW << 8 >> 20;
+    // SAFETY: a TLB can always forget. The assembly may read any memory, for the compiler: so writes to the tables
+    // come before it.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vaae1is, {page}",
+            "dsb ish",
+            "isb",
+            page = in(reg) page,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Tells the compiler that something other than Rust code reads this table. Else it could see that the adapter
+/// enters a page, never reads the entry, and removes it, and leave out both writes. No instruction comes of it.
+pub fn tables_are_read(leaf: &[u64; PAGE_WORDS]) {
+    // SAFETY: no instruction.
+    unsafe { asm!("/* {0} */", in(reg) leaf.as_ptr(), options(nostack, preserves_flags)) };
+}
+
+/// Writes this memory back from all caches, and removes it from them.
+pub fn write_back(range: Range<usize>) {
+    let line = 4 << read_ctr_el0().dminline();
+    for at in (range.start & !(line - 1)..range.end).step_by(line) {
+        // SAFETY: does not change what memory holds, for anyone who uses the caches.
+        unsafe { asm!("dc civac, {at}", at = in(reg) at, options(nostack, preserves_flags)) };
+    }
+    // SAFETY: a barrier.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
 /// Notes that this core reports a failure. Returns false if it did so before: then the report

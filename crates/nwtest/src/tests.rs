@@ -1,14 +1,18 @@
-//! The tests. Each has an expectation for OP-TEE and for Verusty at stage 0.
+//! The tests. Each has an expectation for OP-TEE and for Verusty. Those that send
+//! messages are in hostile.rs.
 //!
 //! What OP-TEE does is taken from its interface file optee_smc.h, with one exception: to an unknown
 //! yielding call OP-TEE answers EBADCMD, where that file and the convention ask for UNKNOWN.
 use crate::console::{print, println};
 use crate::framework::{check, Test, TestResult};
+use crate::hostile::*;
 use crate::smc::{self, call};
 use core::cell::UnsafeCell;
 
-/// Stage 0 knows no function, so every call has to answer UNKNOWN.
-pub const STAGE0: bool = cfg!(feature = "expect-stage0");
+/// Stage 1 has the fast calls, and registers memory, but runs no TA.
+pub const STAGE1: bool = cfg!(feature = "expect-stage1");
+pub const VERUSTY: bool = STAGE1;
+pub const EXPECT: &str = if STAGE1 { "stage1" } else { "optee" };
 /// Fixed, so that a failure can be repeated.
 pub const SEED: u64 = 0x5645_5255_5354_5931;
 const RANDOM_CALLS: u32 = 4096;
@@ -41,14 +45,37 @@ tests![
     hostile_registers,
     random_calls,
     alive_after_random_calls,
+    open_session_device_pta,
+    open_session_unknown_ta,
+    open_session_malformed,
+    commands_without_session,
+    unknown_commands,
+    message_too_long,
+    message_address,
+    register_use_unregister,
+    register_many_pages,
+    register_malformed,
+    register_bad_list_address,
+    register_bad_pages,
+    register_circular_list,
+    register_same_cookie,
+    unregister_malformed,
+    registered_message_place,
+    register_until_full,
+    more_calls_than_threads,
+    random_messages,
+    race_message,
+    race_page_list,
+    race_two_callers,
     register_report,
 ];
 
-const UNKNOWN: u32 = 0xffff_ffff;
-const OK: u32 = 0;
-const ERESUME: u32 = 3;
-const EBADADDR: u32 = 4;
-const EBADCMD: u32 = 5;
+pub const UNKNOWN: u32 = 0xffff_ffff;
+pub const OK: u32 = 0;
+pub const ETHREAD_LIMIT: u32 = 1;
+pub const ERESUME: u32 = 3;
+pub const EBADADDR: u32 = 4;
+pub const EBADCMD: u32 = 5;
 const ENOTAVAIL: u32 = 7;
 
 const FAST: u64 = 1 << 31;
@@ -70,7 +97,7 @@ const PSCI_VERSION: u64 = smccc::psci::PSCI_VERSION as u64;
 const SMCCC_VERSION: u64 = smccc::arch::SMCCC_VERSION as u64;
 
 const CALLS_COUNT: u64 = fast(OWNER_API, 0xff00);
-const CALLS_UID: u64 = fast(OWNER_API, 0xff01);
+pub const CALLS_UID: u64 = fast(OWNER_API, 0xff01);
 const CALLS_REVISION: u64 = fast(OWNER_API, 0xff03);
 const GET_OS_UUID: u64 = fast(OWNER_TOS, 0);
 const GET_OS_REVISION: u64 = fast(OWNER_TOS, 1);
@@ -82,15 +109,15 @@ const ENABLE_SHM_CACHE: u64 = fast(OWNER_TOS, 11);
 const BOOT_SECONDARY: u64 = fast(OWNER_TOS, 12);
 const VM_CREATED: u64 = fast(OWNER_TOS, 13);
 const VM_DESTROYED: u64 = fast(OWNER_TOS, 14);
-const GET_THREAD_COUNT: u64 = fast(OWNER_TOS, 15);
+pub const GET_THREAD_COUNT: u64 = fast(OWNER_TOS, 15);
 const ENABLE_ASYNC_NOTIF: u64 = fast(OWNER_TOS, 16);
 const GET_ASYNC_NOTIF_VALUE: u64 = fast(OWNER_TOS, 17);
 const GET_PROTMEM_CONFIG: u64 = fast(OWNER_TOS, 20);
 
-const RETURN_FROM_RPC: u64 = yielding(OWNER_TOS, 3);
-const CALL_WITH_ARG: u64 = yielding(OWNER_TOS, 4);
-const CALL_WITH_RPC_ARG: u64 = yielding(OWNER_TOS, 18);
-const CALL_WITH_REGD_ARG: u64 = yielding(OWNER_TOS, 19);
+pub const RETURN_FROM_RPC: u64 = yielding(OWNER_TOS, 3);
+pub const CALL_WITH_ARG: u64 = yielding(OWNER_TOS, 4);
+pub const CALL_WITH_RPC_ARG: u64 = yielding(OWNER_TOS, 18);
+pub const CALL_WITH_REGD_ARG: u64 = yielding(OWNER_TOS, 19);
 
 /// Left out of the random calls, for both kinds of BL32 so that the sequence is the same.
 const NOT_RANDOM: [(u64, &str); 10] = [
@@ -111,25 +138,47 @@ const NOT_RANDOM: [(u64, &str); 10] = [
 
 /// The answer to a function that nobody defines.
 fn unknown_answer(fid: u64) -> u32 {
-    if STAGE0 || fid & FAST != 0 {
+    if VERUSTY || fid & FAST != 0 {
         UNKNOWN
     } else {
         EBADCMD
     }
 }
 
-/// Checks w0, and with OP-TEE also w1.. ; stage 0 has to answer UNKNOWN instead.
+/// How many of w0 to w3 mean something when Verusty answers. The others have to be zero.
+pub fn meaningful_results(fid: u64) -> usize {
+    match seen_by_bl32(fid) {
+        CALLS_UID | GET_OS_UUID | EXCHANGE_CAPABILITIES => 4,
+        CALLS_REVISION | GET_OS_REVISION | GET_THREAD_COUNT => 2,
+        _ => 1,
+    }
+}
+
+/// The exact answer of stage 1 to a fast call, see docs/ADAPTER.md.
+fn stage1_fast(fid: u64, a1: u64) -> [u32; 4] {
+    const CAPABILITIES: u32 = 0x44;
+    match seen_by_bl32(fid) {
+        CALLS_COUNT => [13, 0, 0, 0],
+        CALLS_UID => [0x384f_b3e0, 0xe7f8_11e3, 0xaf63_0002, 0xa5d5_c51b],
+        CALLS_REVISION => [2, 0, 0, 0],
+        GET_OS_UUID => [0xb9bd_f9ab, 0xc1a5_40a6, 0x9849_dac5, 0x018e_70ca],
+        GET_OS_REVISION => [0, 1, 0, 0],
+        EXCHANGE_CAPABILITIES if a1 as u32 <= 1 => [OK, CAPABILITIES, 0, 4],
+        EXCHANGE_CAPABILITIES => [ENOTAVAIL, CAPABILITIES, 0, 0],
+        DISABLE_SHM_CACHE => [ENOTAVAIL, 0, 0, 0],
+        ENABLE_SHM_CACHE => [OK, 0, 0, 0],
+        GET_THREAD_COUNT => [OK, 8, 0, 0],
+        _ => [UNKNOWN, 0, 0, 0],
+    }
+}
+
+/// Checks w0, and with OP-TEE also w1.. ; stage 1 has an exact answer to each fast call.
 fn expect(fid: u64, args: &[u64], optee: &[u32]) -> TestResult {
     let a = call(fid, args);
-    if STAGE0 {
-        check!(
-            a.w(0) == UNKNOWN,
-            "SMC {fid:#x}: w0={:#x}, expected unknown",
-            a.w(0)
-        );
-        return Ok(());
-    }
-    for (n, &want) in optee.iter().enumerate() {
+    let exact = stage1_fast(fid, args.first().copied().unwrap_or(0));
+    let stage1 = STAGE1 && fid & FAST != 0 && smc::reaches_bl32(fid);
+    let want = if stage1 { &exact } else { optee };
+    for (n, &want) in want.iter().enumerate() {
         check!(
             a.w(n) == want,
             "SMC {fid:#x}: w{n}={:#x}, expected {want:#x}",
@@ -170,12 +219,11 @@ fn api_revision() -> TestResult {
 }
 
 fn api_call_count() -> TestResult {
-    let n = call(CALLS_COUNT, &[]).w(0);
-    if STAGE0 {
-        check!(n == UNKNOWN, "{n:#x} calls, expected unknown");
-    } else {
-        check!(n > 0 && n < 0x1_0000, "{n:#x} calls");
+    if STAGE1 {
+        return expect(CALLS_COUNT, &[], &[]);
     }
+    let n = call(CALLS_COUNT, &[]).w(0);
+    check!(n > 0 && n < 0x1_0000, "{n:#x} calls");
     Ok(())
 }
 
@@ -189,18 +237,17 @@ fn os_uuid() -> TestResult {
 
 /// The number belongs to the image under test, so only its form is checked.
 fn os_revision() -> TestResult {
-    let a = call(GET_OS_REVISION, &[]);
-    if STAGE0 {
-        check!(a.w(0) == UNKNOWN, "w0={:#x}, expected unknown", a.w(0));
-    } else {
-        println!(
-            "nwtest: note OP-TEE {}.{} build {:08x}",
-            a.w(0),
-            a.w(1),
-            a.w(2)
-        );
-        check!((3..100).contains(&a.w(0)) && a.w(1) < 1000, "not a version");
+    if STAGE1 {
+        return expect(GET_OS_REVISION, &[], &[]);
     }
+    let a = call(GET_OS_REVISION, &[]);
+    println!(
+        "nwtest: note OP-TEE {}.{} build {:08x}",
+        a.w(0),
+        a.w(1),
+        a.w(2)
+    );
+    check!((3..100).contains(&a.w(0)) && a.w(1) < 1000, "not a version");
     Ok(())
 }
 
@@ -211,11 +258,13 @@ fn exchange_capabilities() -> TestResult {
     const ALL_KNOWN: u32 = (1 << 10) - 1;
     // Bit 0, "one processor", is the only capability that the normal world can have.
     for nsec in [0, 1] {
-        let a = call(EXCHANGE_CAPABILITIES, &[nsec]);
-        if STAGE0 {
-            check!(a.w(0) == UNKNOWN, "w0={:#x}, expected unknown", a.w(0));
+        if STAGE1 {
+            expect(EXCHANGE_CAPABILITIES, &[nsec], &[])?;
+            // Only the low half counts.
+            expect(EXCHANGE_CAPABILITIES, &[nsec | 0xdead_beef << 32], &[])?;
             continue;
         }
+        let a = call(EXCHANGE_CAPABILITIES, &[nsec]);
         check!(a.w(0) == OK, "w0={:#x}", a.w(0));
         let caps = a.w(1);
         let needed = DYNAMIC_SHM | MEMREF_NULL | RPC_ARG;
@@ -236,17 +285,16 @@ fn exchange_capabilities_refuses_unknown() -> TestResult {
 }
 
 fn thread_count() -> TestResult {
-    let a = call(GET_THREAD_COUNT, &[]);
-    if STAGE0 {
-        check!(a.w(0) == UNKNOWN, "w0={:#x}, expected unknown", a.w(0));
-    } else {
-        check!(
-            a.w(0) == OK && (1..1024).contains(&a.w(1)),
-            "w0={:#x} w1={:#x}",
-            a.w(0),
-            a.w(1)
-        );
+    if STAGE1 {
+        return expect(GET_THREAD_COUNT, &[], &[]);
     }
+    let a = call(GET_THREAD_COUNT, &[]);
+    check!(
+        a.w(0) == OK && (1..1024).contains(&a.w(1)),
+        "w0={:#x} w1={:#x}",
+        a.w(0),
+        a.w(1)
+    );
     Ok(())
 }
 
@@ -256,7 +304,7 @@ fn shm_cache_and_notifications() -> TestResult {
     // Nothing was cached yet, and a second time it is empty as well.
     expect(DISABLE_SHM_CACHE, &[], &[ENOTAVAIL])?;
     expect(DISABLE_SHM_CACHE, &[], &[ENOTAVAIL])?;
-    if STAGE0 {
+    if VERUSTY {
         // OP-TEE's answers here depend on how it was built.
         for fid in [
             GET_SHM_CONFIG,
@@ -484,18 +532,18 @@ fn hostile_registers() -> TestResult {
     Ok(())
 }
 
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
     /// xorshift64*
-    fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
     /// The upper bits are the better ones.
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         (self.next() >> 32) % n
     }
 
@@ -546,7 +594,6 @@ fn seen_by_bl32(fid: u64) -> u64 {
 fn predict(fid: u64) -> Option<u32> {
     let seen = seen_by_bl32(fid);
     match seen {
-        _ if STAGE0 => Some(UNKNOWN),
         RETURN_FROM_RPC => Some(ERESUME),
         CALLS_COUNT
         | CALLS_UID
@@ -576,9 +623,16 @@ fn random_calls() -> TestResult {
         if NOT_RANDOM.iter().any(|&(f, _)| f == seen_by_bl32(fid)) {
             continue;
         }
-        let w0 = call(fid, &args).w(0);
+        let a = call(fid, &args);
+        let w0 = a.w(0);
         done += 1;
-        if predict(fid).is_some_and(|want| w0 != want) {
+        let exact = stage1_fast(fid, args[0]);
+        let bad = if STAGE1 && fid & FAST != 0 && smc::reaches_bl32(fid) {
+            (0..4).any(|n| a.w(n) != exact[n])
+        } else {
+            predict(fid).is_some_and(|want| w0 != want)
+        };
+        if bad {
             wrong += 1;
             if wrong <= 5 {
                 println!("nwtest: note random call {done}: SMC {fid:#x}: w0={w0:#x}");
@@ -595,7 +649,7 @@ fn random_calls() -> TestResult {
 fn alive_after_random_calls() -> TestResult {
     psci_version()?;
     api_uid()?;
-    // A yielding call too, since OP-TEE needs a free thread for it.
+    // A yielding call too, since it needs a free thread.
     fill_page(0xffff, 0);
     expect_message(CALL_WITH_ARG, page_address(), EBADCMD)
 }

@@ -6,6 +6,9 @@
 mod arch;
 mod console;
 mod framework;
+mod hostile;
+mod message;
+mod second_core;
 mod smc;
 mod tests;
 

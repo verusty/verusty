@@ -22,30 +22,47 @@ TARGET = "aarch64-unknown-none-softfloat"
 FROM_STACK = ["bl1.bin", "bl2.bin", "bl31.bin", "bl32_extra2.bin"]
 FROM_BL32_DIR = ["bl32.bin", "bl32_extra1.bin"]
 QEMU = (
-    "qemu-system-aarch64 -nographic -smp 1 -cpu max,sme=off,pauth-impdef=on -d unimp "
+    "qemu-system-aarch64 -nographic -cpu max,sme=off,pauth-impdef=on -d unimp "
     "-semihosting-config enable=on,target=native -m 1057 -bios bl1.bin "
     "-machine virt,acpi=off,secure=on,mte=off,gic-version=3,virtualization=false "
     "-serial mon:stdio -serial file:secure.log"
 ).split()
 
+# The races need a second core.
+CORES = 2
+
 # The tests in crates/nwtest/src/tests.rs, in their order. Kept here as well, so that a test which
 # disappears from the program is noticed. The random calls alone are 4096.
-TESTS = """
+CALL_TESTS = """
     psci_version smccc_version api_uid api_revision api_call_count os_uuid os_revision
     exchange_capabilities exchange_capabilities_refuses_unknown thread_count
     shm_cache_and_notifications unknown_fast unknown_yielding unknown_reserved_bits
     unknown_trusted_app_range forged_secure_returns resume_never_suspended
     hostile_message_pointer hostile_message_contents hostile_registers random_calls
-    alive_after_random_calls register_report
+    alive_after_random_calls
 """.split()
+# Those that need good messages and registered memory.
+MESSAGE_TESTS = """
+    open_session_device_pta open_session_unknown_ta open_session_malformed commands_without_session
+    unknown_commands message_too_long message_address register_use_unregister register_many_pages
+    register_malformed register_bad_list_address register_bad_pages register_circular_list
+    register_same_cookie unregister_malformed registered_message_place register_until_full
+    more_calls_than_threads random_messages race_message race_page_list race_two_callers
+""".split()
+TESTS = CALL_TESTS + MESSAGE_TESTS + ["register_report"]
+EXPECT = ["optee", "stage1"]
 MIN_SMCS = 4096
 
-# All that Verusty may print on the secure console in a run at stage 0. Then TF-A stops the machine.
-STAGE0_REPORT = [
+# What Verusty has to print on the secure console, in this order. Then TF-A stops the machine. Other lines may
+# come in between, unless they sound like a failure. A report after an exception goes on in lines that begin
+# with a space.
+REPORT = [
     r"Verusty \d+\.\d+\.\d+, (debug|release) build",
-    r"verusty: core 0x0 ready, handing over to TF-A",
+    r"verusty: checked: \d+ pages mapped as planned, \d+ of 32768 bytes of the stack used",
+    r"verusty: core 0x0 ready\b.*",
     r"verusty: system off",
 ]
+BAD_WORDS = re.compile(r"panic|exception|unexpected|interrupt|error|fail|^\s", re.IGNORECASE)
 # TF-A panics on purpose while it waits for the power to go, so this may be cut off anywhere.
 LAST_WORDS = "PANIC at PC : 0x"
 
@@ -55,7 +72,7 @@ TEST = re.compile(r"test (\w+) (passed|failed|ignored)")
 END = re.compile(r"end passed=(\d+) failed=(\d+) ignored=(\d+) smcs=(\d+)")
 
 
-def judge(text, expect, tests=TESTS, min_smcs=MIN_SMCS):
+def judge(text, expect, tests, min_smcs=MIN_SMCS):
     """Returns the reasons to refuse this transcript, and a summary. No reason means success."""
     errors = []
     begin = end = None
@@ -124,24 +141,36 @@ def judge(text, expect, tests=TESTS, min_smcs=MIN_SMCS):
 
 
 def judge_secure(text):
-    """Returns the reasons to refuse what Verusty at stage 0 said on the secure console."""
+    """Returns the reasons to refuse what Verusty said on the secure console."""
     lines = text.splitlines()
-    for n, want in enumerate(STAGE0_REPORT):
-        got = lines[n] if n < len(lines) else "nothing"
-        if not re.fullmatch(want, got):
-            return [f"secure console, line {n + 1}: {got!r} instead of {want!r}"]
-    rest = "\n".join(lines[len(STAGE0_REPORT):])
+    if not lines or not re.fullmatch(REPORT[0], lines[0]):
+        return [f"secure console, line 1: {lines[:1]} instead of {REPORT[0]!r}"]
+    missing = REPORT[1:]
+    for n, line in enumerate(lines[1:], 2):
+        if BAD_WORDS.search(line):
+            return [f"secure console, line {n}: {line!r}"]
+        if re.fullmatch(REPORT[0], line):
+            return [f"secure console, line {n}: started twice"]
+        if re.fullmatch(missing[0], line):
+            missing.pop(0)
+        if not missing:
+            return judge_last_words(lines[n:])
+    return [f"secure console: no line {missing[0]!r}"]
+
+
+def judge_last_words(lines):
+    rest = "\n".join(lines)
     if not LAST_WORDS.startswith(rest[:len(LAST_WORDS)]) or "erusty" in rest:
         return [f"secure console, after the power-off: {rest[:200]!r}"]
     return []
 
 
 def build(expect, profile):
-    cmd = ["cargo", "build", "-j8", "-p", "nwtest", "--target", TARGET]
+    cmd = ["cargo", "build", "--locked", "-p", "nwtest", "--target", TARGET]
     if profile == "release":
         cmd.append("--release")
-    if expect == "stage0":
-        cmd += ["--features", "expect-stage0"]
+    if expect != "optee":
+        cmd += ["--features", f"expect-{expect}"]
     subprocess.run(cmd, cwd=REPO, check=True)
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     return REPO / target_dir / TARGET / profile / "nwtest"
@@ -197,13 +226,13 @@ def test(args):
             (work / path.name).symlink_to(path)
         subprocess.run([objcopy(), "-O", "binary", elf, work / "bl33.bin"], check=True)
         start = time.monotonic()
-        text, code = run_limited(QEMU, work, args.timeout)
+        text, code = run_limited([*QEMU, "-smp", str(CORES)], work, args.timeout)
         seconds = time.monotonic() - start
 
-        errors, summary = judge(text, args.expect)
+        errors, summary = judge(text, args.expect, TESTS)
         secure = work / "secure.log"
         secure_text = secure.read_text(errors="replace") if secure.is_file() else ""
-        if args.expect == "stage0":
+        if args.expect != "optee":
             errors += judge_secure(secure_text)
         if code is None:
             errors.append(f"QEMU did not power off within {args.timeout} s and was killed")
@@ -271,7 +300,7 @@ def self_test():
         ("test ran twice", replaced("test two passed", "test one passed"), "ran twice"),
         ("unlisted test", replaced("test two passed", "test four passed"), "not listed"),
         ("garbled result", replaced("two passed", "two pa@sed"), "not understood"),
-        ("other expectation", replaced("expect=optee", "expect=stage0"), "built to expect"),
+        ("other expectation", replaced("expect=optee", "expect=stage1"), "built to expect"),
         ("all ignored", GOOD.replace(" passed", " ignored").replace(
             "passed=3 failed=0 ignored=0", "passed=0 failed=0 ignored=3"), "no test passed"),
         ("no SMC", replaced("smcs=9", "smcs=0"), "only 0 SMCs"),
@@ -301,19 +330,45 @@ def self_test():
         if not any(reason in e for e in errors):
             bad.append(f"{name}: expected '{reason}', got {errors}")
 
-    start = ["Verusty 0.1.0, debug build", "verusty: core 0x0 ready, handing over to TF-A"]
+    checked = "verusty: checked: 501 pages mapped as planned, 9000 of 32768 bytes of the stack used"
+    start = ["Verusty 0.1.0, debug build", checked, "verusty: core 0x0 ready, handing over to TF-A"]
     off = "verusty: system off"
-    good_secure = [[*start, off], [*start, off, "PANIC a"], [*start, off, "PANIC at PC : 0x0e0a1234", "more"]]
+    more = "verusty: core 0x1 on, number 1"
+    good_secure = [
+        [*start, off], [*start, off, "PANIC a"], [*start, off, "PANIC at PC : 0x0e0a1234", "more"],
+        [start[0], "verusty: normal memory: 1 range", *start[1:], more, off],
+        [*start[:2], "verusty: core 0x0 ready", more, off, "PANIC at PC : 0x0e0a1234", "x"],
+    ]
     broken_secure = [
-        [], start, [start[0], off], [*start, "verusty: unexpected interrupt 8", off],
+        [], start, [start[0], off], [*start[:2], off], [start[0], start[2], off], [*start, "verusty: unexpected interrupt 8", off],
         [*start, "verusty: panic on core 0x0: x"], [*start, "PANIC at PC : 0x0e0a1234", off],
         [*start, off, "verusty: exception: x"], [*start, off, "PANIC at PC : 0x0", "verusty: panic"],
         [*start, off, *start, off], ["x", *start, off],
+        [*start, more], [*start, off, more], [*start[:2], off, start[2]],
+        [*start, "verusty: exception: x", off], [*start, "  ESR 0x1", off],
+        [*start, "verusty: panic on core 0x1: x", off], [more, *start, off],
+        [*start, more, *start, off], [*start, more, off, "verusty: core 0x1 off"],
     ]
     for lines_wanted, good in [(good_secure, True), (broken_secure, False)]:
         for transcript in lines_wanted:
             if (not judge_secure("\r\n".join(transcript))) != good:
                 bad.append(f"secure console judged wrongly: {transcript}")
+
+    # The real list, whole and with one result missing.
+    for expect in EXPECT:
+        body = [f"nwtest: begin expect={expect} tests={len(TESTS)} seed=0x1"]
+        body += [f"nwtest: list {name}" for name in TESTS]
+        body += [f"nwtest: test {name} passed" for name in TESTS]
+        body += [f"nwtest: end passed={len(TESTS)} failed=0 ignored=0 smcs={MIN_SMCS}"]
+        for other in EXPECT:
+            errors = judge("\n".join(body), other, TESTS)[0]
+            if (not errors) != (other == expect):
+                bad.append(f"list of {expect} judged as {other}: {errors}")
+        for name in TESTS:
+            errors = judge("\n".join(l for l in body if not l.endswith(f"test {name} passed")),
+                           expect, TESTS)[0]
+            if not any(f"did not finish: {name}" in e for e in errors):
+                bad.append(f"{expect} without {name}: {errors}")
 
     # A program that never ends has to be stopped, and be gone afterwards.
     with tempfile.TemporaryDirectory(prefix="nwtest-") as d:
@@ -333,13 +388,13 @@ def self_test():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("--expect", choices=["optee", "stage0"], default="optee",
+    p.add_argument("--expect", choices=EXPECT, default="optee",
                    help="kind of BL32 (default: optee)")
     p.add_argument("--bl32-dir", metavar="DIR",
                    help="folder with bl32.bin and bl32_extra1.bin (default: $VERUSTY_STACK)")
     p.add_argument("--profile", choices=["debug", "release"], default="debug",
                    help="build of the test program (default: debug)")
-    p.add_argument("--timeout", type=float, default=60, help="seconds for QEMU (default: 60)")
+    p.add_argument("--timeout", type=float, default=120, help="seconds for QEMU (default: 120)")
     p.add_argument("--keep", action="store_true", help="keep the folder with images and logs")
     p.add_argument("--self-test", action="store_true",
                    help="check that broken transcripts are refused; needs no QEMU")

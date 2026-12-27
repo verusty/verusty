@@ -114,7 +114,7 @@ checked for the host and for the bare-metal target. Verus, Z3, rustc and `vstd` 
 
 ## What is not proven
 
-**That the kernel uses the table well.** It must ask for the right events: pin before use, run a TA only between `EnterTa` and `LeaveTa` or `Kill`, wake those who wait as described above, tell Linux that memory is unregistered
+**That the kernel uses the table well.** For registered memory at stage 1 this is proven, in [ADAPTER.md](ADAPTER.md). For TAs it is still open. The kernel must ask for the right events: pin before use, run a TA only between `EnterTa` and `LeaveTa` or `Kill`, wake those who wait as described above, tell Linux that memory is unregistered
 only after `Release`, and clear the memory of a TA only as its sole user.
 
 **That anything ends.** If Linux never resumes a thread, its slot and objects stay in use, and whoever waits for them waits on. Two threads that each close
@@ -141,7 +141,9 @@ other's: a thread that is inside a TA should not wait for another one, but give 
 
 The state machine macros were not needed. They come with a crate of their own, and the ghost map does the same here.
 
-**Still to be done** when the lock comes:
+The boot image has a waiting lock since stage 1, `spin`, with interrupts masked. It is trusted, not proven, and [TRUSTED.md](TRUSTED.md) lists it.
+
+**Still to be done** to replace it by a proven one:
 
 1. A lock that waits. The trial gives up when the lock is taken. That a waiting loop ends cannot be proven without a fair lock, so this needs an exception, listed
    in `TRUSTED.md`, or a lock with a queue. Interrupts must be masked while a core holds the lock.

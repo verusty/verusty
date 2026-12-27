@@ -269,3 +269,46 @@ pub fn smc(before: &Regs, system_pattern: impl Fn(u32) -> u64) -> After {
         }
     }
 }
+
+/// Where the second core starts, with the MMU off as here. The crate `aarch64-rt` has such an entry
+/// as well, but only together with its own way to pass a closure.
+#[unsafe(naked)]
+pub unsafe extern "C" fn second_entry() -> ! {
+    naked_asm!(
+        "mrs     x0, cpacr_el1",
+        "orr     x0, x0, #(3 << 20)",
+        "msr     cpacr_el1, x0",
+        "isb",
+        "adrp    x0, {stack}",
+        "add     x0, x0, :lo12:{stack}",
+        "add     sp, x0, {size}",
+        "bl      {vectors}",
+        "b       {main}",
+        stack = sym SECOND_STACK,
+        size = const SECOND_STACK_SIZE,
+        vectors = sym aarch64_rt::set_exception_vector,
+        main = sym crate::second_core::second_main,
+    )
+}
+
+const SECOND_STACK_SIZE: usize = 0x8000;
+#[repr(C, align(16))]
+struct SecondStack(UnsafeCell<[u8; SECOND_STACK_SIZE]>);
+// SAFETY: only the second core uses it, as its stack.
+unsafe impl Sync for SecondStack {}
+static SECOND_STACK: SecondStack = SecondStack(UnsafeCell::new([0; SECOND_STACK_SIZE]));
+
+/// The virtual counter, which runs all the time and which BL32 cannot stop.
+pub fn counter() -> u64 {
+    let value: u64;
+    // SAFETY: reading has no side effect. The barrier keeps it in its place.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) value) };
+    value
+}
+
+pub fn counter_frequency() -> u64 {
+    let value: u64;
+    // SAFETY: as above.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) value) };
+    value
+}

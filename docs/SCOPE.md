@@ -178,11 +178,14 @@ Outside the verified core we use the crates that RF-A uses, instead of writing o
 | Console | `arm-pl011-uart` |
 | System registers | `arm-sysregs` |
 | Test program: start-up, SMC, PSCI | `aarch64-rt`, `smccc` (`arm-psci` has only the types of PSCI, and makes no calls) |
-| Interrupts, timer (stage 2) | `arm-gic`, `arm-generic-timer` |
+| Page tables of the image itself | `aarch64-paging` |
+| Device tree | `dtoolkit` |
+| Locks | `spin` |
+| Interrupts, timer (when needed) | `arm-gic`, `arm-generic-timer` |
 | FF-A (stage 3) | `arm-ffa` |
 
-A crate that runs in the secure world is trusted code: its version is pinned, and [TRUSTED.md](TRUSTED.md) names it. The core itself depends only on `vstd`. Page tables, and the checks
-of what Linux sends, stay in verified code. If `arm-ffa` decodes messages, a proof must hold for whatever it returns, and it must be shown not to panic.
+A crate that runs in the secure world is trusted code: its version is pinned, and [TRUSTED.md](TRUSTED.md) names it. The core itself depends only on `vstd`. Page tables that show memory of Linux or of TAs, and the checks
+of what Linux sends, stay in verified code. Those of the image itself are made once at boot by `aarch64-paging`, and checked at every boot. If `arm-ffa` decodes messages, a proof must hold for whatever it returns, and it must be shown not to panic.
 
 ## Security goal
 
@@ -229,7 +232,7 @@ being deleted or replaced by an older version, since there is no RPMB; the claim
 
 ## Stages
 
-**One core first, but a model for many.** Stages 0 to 3 run with one core. The proofs treat several from the beginning.
+**One core first, but a model for many.** Until stage 3 only one core at a time is in the kernel, but any core may call. The proofs treat several from the beginning.
 
 | | Stage | Done when |
 |---|---|---|
@@ -306,4 +309,4 @@ The layers follow RF-A, which has unit tests on the host with a fake platform, a
 
 ## Next
 
-Stages P and 0 are done, on QEMU. Together they took about 4 hours [M], where we had estimated 6 to 21. Next is stage 1.
+Stages P, 0 and 1 are done, on QEMU. P and 0 together took about 4 hours [M], where we had estimated 6 to 21. Stage 1 took about 5 and a half [M], against 4 to 12. Next is stage 2.

@@ -11,6 +11,9 @@ CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-target}")
 export CARGO_TARGET_DIR
 export CARGO_TERM_COLOR=never
 start=$SECONDS
+# Each guest needs a folder with 70 MB of images. /tmp can be memory.
+export TMPDIR="$CARGO_TARGET_DIR/tmp"
+mkdir -p "$TMPDIR" || exit 1
 work=$(mktemp -d -t verusty-check-XXXXXX) || exit 1
 
 # Each job gets a process group of its own, so that all of it can be stopped.
@@ -51,7 +54,7 @@ lints() {
     step "clippy, image" cargo clippy --locked -p verusty --target $target -- -D warnings || bad=1
     step "clippy, image, release" cargo clippy --locked -p verusty --target $target --release -- -D warnings || bad=1
     step "clippy, nwtest for OP-TEE" cargo clippy --locked -p nwtest --target $target -- -D warnings || bad=1
-    step "clippy, nwtest for stage 0" cargo clippy --locked -p nwtest --target $target --features expect-stage0 -- -D warnings || bad=1
+    step "clippy, nwtest for stage 1" cargo clippy --locked -p nwtest --target $target --features expect-stage1 -- -D warnings || bad=1
     step "self-test of test-nw.py" scripts/test-nw.py --self-test || bad=1
     step "self-test of run-qemu.py" scripts/run-qemu.py --self-test || bad=1
     return $bad
@@ -67,8 +70,9 @@ guests() {
     step "build, $profile" cargo build --locked -p verusty --target $target $flag || return 1
     step "image files, $profile" scripts/mkimage.py "$elf" "$images" || return 1
     step "normal-world tests, $profile" \
-        scripts/test-nw.py --expect stage0 --bl32-dir "$images" --profile "$profile" || bad=1
-    # Boots Linux twice, with two cores, and switches them off and on in between.
+        scripts/test-nw.py --expect stage1 --bl32-dir "$images" --profile "$profile" || bad=1
+    # On one core. Then with two, which it switches off and on, and with a reboot in between.
+    step "Linux with one core, $profile" scripts/run-qemu.py "$elf" --rebind || bad=1
     step "Linux boot and power cycle, $profile" scripts/run-qemu.py "$elf" --power-cycle || bad=1
     return $bad
 }

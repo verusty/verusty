@@ -2,9 +2,11 @@
 // docs/BOOT.md describes the contract.
 
 // Sets sp to the top of this core's own stack. Keeps x0-x8, changes x9-x11 and the flags.
-// The index is computed as TF-A does on this platform: 16 cores in a cluster. A core outside the
-// range has no stack, so it stops here, without a message.
+// The index is computed as TF-A does on this platform: 16 cores in a cluster. `core_number` in arch.rs
+// does the same. A core outside the range has no stack, so it stops here, without a message.
+// TF-A enters with all exceptions masked. The locks rely on that, so this makes sure.
 .macro set_stack
+    msr     daifset, #0xf
     mrs     x9, mpidr_el1
     ubfx    x10, x9, #16, #8            // Aff2
     cbnz    x10, stop
@@ -20,35 +22,59 @@
     adrp    x11, __stacks_start
     add     x11, x11, :lo12:__stacks_start
     add     x10, x10, #1
-    mov     x9, #{STACK_SIZE}
+    mov     x9, #{STACK_STRIDE}
     madd    x11, x10, x9, x11
     mov     sp, x11
 .endm
 
-// Puts EL1 into a known state on a core that TF-A has just given us. Changes x9.
+// Puts EL1 into a known state on a core that TF-A has just given us, with the MMU and the caches off.
+// Changes x9.
 .macro init_el1
     msr     daifset, #0xf
-    ldr     x9, ={SCTLR}
+    ldr     x9, ={SCTLR_OFF}
     msr     sctlr_el1, x9
     // Any floating-point or SVE instruction traps: those registers hold values of the normal world.
     msr     cpacr_el1, xzr
     adrp    x9, exception_vectors
     add     x9, x9, :lo12:exception_vectors
     msr     vbar_el1, x9
-    msr     tpidr_el1, xzr              // no failure reported yet, see `stop_reporting`
+    msr     tpidr_el1, xzr              // no failure reported yet, see `start_reporting`
     isb
 .endm
 
-// Leaves for TF-A with x1 as set by the caller. x2-x4 are cleared, since TF-A passes x1-x4 on to
-// the normal world after a call. It never comes back here: each entry goes through the table.
-.macro return_to_monitor function
-    mov     x2, xzr
-    mov     x3, xzr
-    mov     x4, xzr
+// Removes the lines of our memory from the caches, from the first byte of the image to the last stack.
+// Only while the MMU is off, and before any other core runs. Changes x9-x12 and the flags.
+.macro drop_lines operation
+    mrs     x9, ctr_el0
+    ubfx    x9, x9, #16, #4             // DminLine: the smallest line, as a power of two, in words
+    mov     x10, #4
+    lsl     x10, x10, x9
+    adrp    x11, __text_start
+    adrp    x12, __stacks_end           // both are page boundaries
+    dsb     sy                          // what we wrote past the caches is in memory first
+1:  dc      \operation, x11
+    add     x11, x11, x10
+    cmp     x11, x12
+    b.lo    1b
+    dsb     sy
+.endm
+
+// Leaves for TF-A with x1 to x4 as set by the caller. After a call TF-A passes them on to the normal
+// world. It never comes back here: each entry goes through the table.
+.macro leave function
     movz    x0, #0xbe00, lsl #16        // fast call, owner 62: the dispatcher
     movk    x0, #\function
     smc     #0
     b       stop
+.endm
+
+// The same where there is no answer. x1 = 0 means success, and TF-A panics on anything else.
+.macro return_to_monitor function
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    leave   \function
 .endm
 
 .section .text.boot, "ax"
@@ -56,6 +82,10 @@
 .global _start
 _start:
     init_el1
+    // TF-A had this memory in its caches. A line that is written back later would destroy what we write
+    // now, past the caches. Cleaning too, and not only invalidating, keeps the image if TF-A has not
+    // written all of it back.
+    drop_lines civac
     set_stack
     adrp    x9, __bss_start
     add     x9, x9, :lo12:__bss_start
@@ -65,10 +95,55 @@ _start:
     b.hs    2f
     stp     xzr, xzr, [x9], #16
     b       1b
-2:  bl      {boot}
+2:  // Ones in the whole stack, so that `boot` can check how much of it was used.
+    mov     x9, sp
+    sub     x10, x9, #{STACK_SIZE}
+    mov     x11, #-1
+3:  stp     x11, x11, [x10], #16
+    cmp     x10, x9
+    b.lo    3b
+    mov     x0, x2                      // the address of the device tree
+    bl      {boot}
     adrp    x1, vector_table
     add     x1, x1, :lo12:vector_table
-    return_to_monitor 0
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    leave   0
+
+// Called by `boot` once the page tables are written. Until now all writes went past the caches, so the
+// caches must hold nothing of our memory when they go on, not even clean lines. Invalidating is enough.
+.global first_mmu_on
+first_mmu_on:
+    drop_lines ivac
+    // and on to:
+
+// Switches on the MMU and the caches of this core, with the tables that every core uses. The upper half of
+// the address space stays off, until `use_window` in arch.rs. Reads only constants of the image: what
+// another core wrote may still lie in its cache. Keeps x0-x8, changes x9-x11 and the flags.
+mmu_on:
+    ldr     x9, ={MAIR}
+    msr     mair_el1, x9
+    ldr     x9, ={TCR}
+    mrs     x10, id_aa64mmfr0_el1
+    and     x10, x10, #0xf              // PARange: the size of a physical address
+    mov     x11, #5                     // 48 bits, the most that pages of 4 KB can hold here
+    cmp     x10, x11
+    csel    x10, x10, x11, lo
+    bfi     x9, x10, #{IPS_SHIFT}, #3
+    msr     tcr_el1, x9
+    adrp    x9, {tables}                // the root is the first table, on a page boundary
+    msr     ttbr0_el1, x9
+    dsb     sy                          // the tables are written
+    isb
+    tlbi    vmalle1                     // what the TLB holds after a reset is not defined
+    ic      iallu
+    dsb     nsh
+    isb
+    ldr     x9, ={SCTLR_ON}
+    msr     sctlr_el1, x9
+    isb
+    ret
 
 // The dispatcher sets the program counter to an entry of this table, so each entry is one
 // instruction of 4 bytes. The order is fixed by struct optee_vectors in TF-A.
@@ -84,60 +159,70 @@ vector_table:
     b       enter_system_off
     b       enter_system_reset
 
-// x0-x7 hold the arguments of the caller in the normal world.
+// x0-x7 hold the arguments of the caller in the normal world. A call returns its four words in x0 and x1.
+// They go into the low halves of x1 to x4. This also clears the upper halves.
+.macro return_answer
+    lsr     x4, x1, #32
+    mov     w3, w1
+    lsr     x2, x0, #32
+    mov     w1, w0
+    leave   5
+.endm
+
 enter_yielding_smc:
     set_stack
     bl      {yielding_smc}
-    mov     w1, w0                      // also clears the upper half
-    return_to_monitor 5
+    return_answer
 
 enter_fast_smc:
     set_stack
     bl      {fast_smc}
-    mov     w1, w0
-    return_to_monitor 5
+    return_answer
 
-// A new core, with nothing but the state that TF-A gives a fresh context. x1 = 0 means success
-// here and below. TF-A panics on anything else.
+// A new core, with nothing but the state that TF-A gives a fresh context.
 enter_cpu_on:
     init_el1
+    bl      mmu_on                      // before the first access to memory
     set_stack
     bl      {cpu_on}
-    mov     x1, xzr
     return_to_monitor 1
 
 enter_cpu_off:
     set_stack
     bl      {cpu_off}
-    mov     x1, xzr
     return_to_monitor 2
 
-// TF-A has restored the system registers of EL1 that it saved after the suspend.
+// After a suspend with power down. TF-A has restored the registers of EL1 that it saved after `enter_cpu_suspend`, so the
+// MMU is off. The rest is as on a new core: what its TLB and instruction cache hold is not defined.
 enter_cpu_resume:
-    mov     x1, xzr
+    init_el1
+    bl      mmu_on
+    set_stack
+    bl      {cpu_resume}
     return_to_monitor 4
 
-// Nothing to save: no state lives in this core between two entries.
+// No state lives in this core between two entries, so there is nothing to save. But TF-A saves our registers now, and
+// restores them before we run again. With the MMU on, our first instruction would then be fetched through a TLB that
+// nobody has cleared. The code is mapped to its own address, and is in memory, so it goes on without MMU and caches.
 enter_cpu_suspend:
-    mov     x1, xzr
+    ldr     x9, ={SCTLR_OFF}
+    msr     sctlr_el1, x9
+    isb
     return_to_monitor 3
 
 enter_fiq:
     set_stack
     bl      {fiq}
-    mov     x1, xzr
     return_to_monitor 6
 
 enter_system_off:
     set_stack
     bl      {system_off}
-    mov     x1, xzr
     return_to_monitor 7
 
 enter_system_reset:
     set_stack
     bl      {system_reset}
-    mov     x1, xzr
     return_to_monitor 8
 
 // Stops this core for good, with every exception masked.
@@ -173,8 +258,8 @@ exception_vectors:
     vector  14
     vector  15
 
-// Starts at the top of the stack again, because sp itself may be what is wrong. A second
-// exception, from the report, must not report again.
+// Starts at the top of the stack again, because sp itself may be what is wrong: after an overflow it
+// points into the guard page. A second exception, from the report, must not report again.
 exception:
     mrs     x9, tpidr_el1
     cbnz    x9, stop
@@ -193,5 +278,5 @@ exception:
     .space  40
 
 .section .stacks, "aw", %nobits
-.balign 16
-    .space  {CORES} * {STACK_SIZE}
+.balign 4096
+    .space  {CORES} * {STACK_STRIDE}

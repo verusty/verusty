@@ -1,0 +1,24 @@
+[package]
+name = "verusty-adapter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+verusty-core.workspace = true
+vstd.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)", "cfg(verus_only)"] }
+
+# Verus knows plain arithmetic and `match` better than what these suggest.
+[lints.clippy]
+manual_div_ceil = "allow"
+manual_is_multiple_of = "allow"
+manual_range_contains = "allow"
+question_mark = "allow"

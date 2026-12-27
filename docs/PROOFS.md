@@ -1,13 +1,13 @@
 # What is proven: an introduction
 
-A guided tour of the proofs in `crates/core`, for readers who know Rust but not Verus. [THREADS.md](THREADS.md) describes the design and lists every
-theorem. [TRUSTED.md](TRUSTED.md) lists what the proofs take for granted. In doubt, the source decides.
+A guided tour of the proofs, for readers who know Rust but not Verus. It goes through `crates/core` slowly, and then shows how [`crates/adapter`](#what-linux-sends) builds on it.
+[THREADS.md](THREADS.md) and [ADAPTER.md](ADAPTER.md) describe the two designs and list every theorem. [TRUSTED.md](TRUSTED.md) lists what the proofs take for granted. In doubt, the source decides.
 
-In one sentence: **the code that keeps track of calls does only what a model allows, and in that model nothing is released while a call holds it, whatever Linux
-does and in whatever order.**
+In two sentences: **the code that keeps track of calls does only what a model allows, and in that model nothing is released while a call holds it, whatever Linux
+does and in whatever order. The code that answers Linux touches only normal memory, writes only its answer, and gives memory back only when no call holds it.**
 
-**This is one part of a TEE, not a verified TEE.** The boot image does not use the verified code yet, and there are no trusted applications (TAs) that it could protect.
-We proved this part first because the rest is built on it.
+**This is one part of a TEE, not a verified TEE.** The boot image uses the verified code to talk to Linux, but there are no trusted applications (TAs) yet that it could protect,
+and no call stops in the middle. We proved this part first because the rest is built on it.
 
 ## The problem
 
@@ -57,12 +57,12 @@ Without being asked, Verus also proves for all `fn` that arithmetic does not ove
 | Invariant | [`invariant.rs`](../crates/core/src/invariant.rs) | What is true in every state that can be reached |
 | Theorems | [`theorems.rs`](../crates/core/src/theorems.rs) | What we want to be true. **Read the statements** |
 | Runs | [`runs.rs`](../crates/core/src/runs.rs) | That the model can do its work |
-| Code | [`thread.rs`](../crates/core/src/thread.rs) | What will run in the kernel |
+| Code | [`thread.rs`](../crates/core/src/thread.rs) | What runs in the kernel |
 | Trial | [`route.rs`](../crates/core/src/route.rs) | How the code can go under a lock on real cores |
 
 **1. The model.** `State` holds cores, threads and objects: sessions, TA instances and registered memory. `step(s, e, out, z)` says whether event `e` in state `s` may be
 answered with `out` and lead to state `z`. An `Execution` starts with everything free and takes any number of steps. One step is what one core does while it
-holds a lock on the table. The kernel will have to provide that lock. Nothing limits which core takes the next step, so **every interleaving is an execution**, on any number of cores.
+holds a lock on the table. The boot image provides that lock, which is not verified. Nothing limits which core takes the next step, so **every interleaving is an execution**, on any number of cores.
 
 **2. The theorems** hold for the model. Some speak about every state of an `Execution`. Others speak about one step from any state with the
 invariant `inv`, and `reachable_states_are_sound` says that every state that can be reached has it.
@@ -148,15 +148,38 @@ The theorems behind each answer are listed in [THREADS.md](THREADS.md#the-theore
 | Does anything leak? | A free slot holds nothing. An object that is being made or closed always has a thread that holds it, and a live TA has such a thread or a session. If Linux never resumes that thread, the object stays |
 | Does it do anything useful? | Events that make sense are not refused, and four complete runs are proven to work |
 
+## What Linux sends
+
+[`crates/adapter`](../crates/adapter/src) answers the calls of Linux's driver. Its proof has the same form: a definition of what may happen, code that is proven to follow it, and theorems about the definition.
+
+**The definition** is `does` in [`outcome.rs`](../crates/adapter/src/outcome.rs): `does(k, core, x, z, m, r)` says that a call on `core` with registers `x` may lead from what we know, `k`, to `z`, give the answer `r`,
+and move exactly the words `m` between us and Linux, in this order. The contract of `Adapter::call` promises it **for all registers, whatever the memory of Linux holds.**
+
+**Linux can change its memory while we look at it.** So the function that reads promises nothing about what it returns, not even that two reads of one place agree. The adapter copies a message once, and decides from the copy.
+
+**Three examples of what follows:**
+
+| Theorem | In words |
+|---|---|
+| `only_normal_memory_is_touched` | Whatever address Linux passes, no byte outside of normal memory is read or written |
+| `only_the_answer_is_written` | An accepted call writes three words, into its own message, at the end. A refused one writes nothing |
+| `good_registration_succeeds` | A list of pages as the driver makes it is accepted, if there is room. Without this, a program that refuses everything would do |
+
+**How it reaches memory.** Memory of Linux is not mapped, but for one page at a time, in a *window*. Verified code writes the page table for it, and `window_reaches_only_what_is_shown` says, in a model of the processor's walk
+through that table, that every address there leads to the page shown, or nowhere.
+
+**Where the proof ends.** Rust code that is not verified copies the words and executes the instructions for the TLB. The trait `Glue` states what it has to do, and we assume that it does.
+[`example.rs`](../crates/adapter/src/example.rs) is a verified implementation, with memory that can hold anything. It shows that the assumption does not contradict itself.
+
 ## What is not proven
 
-- **That the kernel uses it well.** It must pin what it touches, and ask before it enters a TA. Without a pin nothing is promised. This kernel does not exist yet.
+- **That the kernel uses it well.** It must pin what it touches, and ask before it enters a TA. Without a pin nothing is promised. For registered memory this is proven now, for TAs there is no kernel yet.
 - **That anything ends.** Linux can leave a call suspended for ever. Its slot and all it holds are then lost until the next start, and whoever waits for them waits on. Two calls can also
   wait for each other for ever; the kernel must avoid that.
 - **That the right process gets the answer.** Linux can resume a call that belongs to another of its processes. The call is safe, but Linux can deliver the result to anyone.
 - **What is in registers and memory.** The model knows who may use something, not what it contains.
-- **Several real cores.** `route.rs` proves this for a small trial: two cores, two threads, and a lock that gives up when it is taken. The real lock is still to come.
-- **The boot image.** `crates/image` is ordinary, tested code. See [BOOT.md](BOOT.md) and [TESTING.md](TESTING.md).
+- **Several real cores.** `route.rs` proves this for a small trial: two cores, two threads, and a lock that gives up when it is taken. The lock in the boot image is another one, from the crate `spin`, and is trusted.
+- **The boot image.** `crates/image` is ordinary, tested code, and it has to keep the promises listed in [TRUSTED.md](TRUSTED.md). See [BOOT.md](BOOT.md) and [TESTING.md](TESTING.md).
 
 [THREADS.md](THREADS.md#what-is-not-proven) has the details, and what must be done for real cores.
 
@@ -164,11 +187,12 @@ The theorems behind each answer are listed in [THREADS.md](THREADS.md#the-theore
 
 Verus checks proofs, not whether the statements say the right thing. We did three things about that:
 
-- **An independent review** of the first version, by an AI agent that had not written it. It found that two calls could have been inside one TA, and that nothing said a
+- **Independent reviews** by AI agents that had not written the code. For the core, one found that two calls could have been inside one TA, and that nothing said a
   suspended call is recorded with the reason that it stated. Both are fixed and are theorems now.
-- **113 planted bugs**, one at a time in a copy: in the code, in the model and in the trial with the lock. For example, a resume of a running thread, a forgotten pin, or
+  For the adapter, one found that nothing kept the contract of `Glue` from contradicting itself, and that a new kernel after a kexec could be refused. Both are fixed.
+- **113 planted bugs in the core**, one at a time in a copy: in the code, in the model and in the trial with the lock. For example, a resume of a running thread, a forgotten pin, or
   a release while others use the object. Verification failed for each. This shows that contracts, invariant and theorems notice such mistakes, not that they notice all. The script for this is not in the repository yet.
-- **Tests of the compiled code**, among them a million random hostile events.
+- **Tests of the compiled code**, among them a million random hostile events for the core, and in QEMU 45 tests that send malformed calls, some while a second core rewrites the message.
 
 No human expert has reviewed the statements yet. If you read them and find one that says too little, please open an issue.
 
@@ -177,5 +201,5 @@ No human expert has reviewed the statements yet. If you read them and find one t
     scripts/install-verus.sh     # once: the pinned Verus
     scripts/verify.sh            # about two and a half minutes, with less than 5 GB of memory
 
-The script first searches the source for ways around the proof, such as `assume`. It verifies the crate, and then twice more with Verus' own ban on such escapes: for the host and
+The script first searches the source for ways around the proof, such as `assume`. It verifies the core together with `vstd`, and then both crates twice with Verus' own ban on such escapes: for the host and
 for the bare-metal target. Then it runs the tests. To see a proof fail, change a line in `thread.rs`, for instance let `Exit` ignore what the thread holds, and run it again.

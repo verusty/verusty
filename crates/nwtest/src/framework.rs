@@ -30,7 +30,7 @@ macro_rules! check {
 pub(crate) use check;
 
 pub fn run_all(list: &[Test]) {
-    let expect = if tests::STAGE0 { "stage0" } else { "optee" };
+    let expect = tests::EXPECT;
     // TF-A may have left the cursor in the middle of a line.
     println!("");
     println!(

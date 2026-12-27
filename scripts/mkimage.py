@@ -14,7 +14,7 @@ import pathlib
 import struct
 import sys
 
-# Secure DRAM of QEMU virt, as TF-A gives it to BL32. The same range is in crates/image/link.ld.
+# Secure DRAM of QEMU virt, as TF-A gives it to BL32. The same range is in link.ld and src/memory.rs of crates/image.
 BASE = 0x0E100000
 SIZE = 0x00F00000
 
