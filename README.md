@@ -2,7 +2,8 @@
 
 A TEE operating system for Arm TrustZone in Rust, to be verified with [Verus](https://github.com/verus-lang/verus).
 
-**Status: planning. There is no code yet.**
+**Status: early.** Verusty boots under TF-A in OP-TEE's place, and Linux boots beside it, on QEMU. It offers no service yet: Linux's driver finds nothing
+to talk to, and no trusted application runs. What is verified is the design for calls that stop in the middle, together with the code for its bookkeeping. The boot image does not use that code yet.
 
 Verusty is meant to take the place of [OP-TEE OS](https://github.com/OP-TEE/optee_os) in the existing stack. TF-A, U-Boot, Linux with
 its `optee` driver, `libteec` and `tee-supplicant` stay as they are. Trusted applications are to be recompiled, not rewritten.
@@ -10,6 +11,22 @@ its `optee` driver, `libteec` and `tee-supplicant` stay as they are. Trusted app
 [docs/SCOPE.md](docs/SCOPE.md) has the goals, the design decisions, what is to be proven and what is not, and the stages.
 
 This is a research project, developed in the open and written largely by AI agents. It is not affiliated with OP-TEE.
+
+## Build and test
+
+On x86-64 Linux, with `rustup`, `curl`, `unzip`, `python3` and `qemu-system-aarch64`:
+
+    scripts/install-verus.sh     # the pinned Verus, into ~/.local/opt/verus, and its Rust toolchain
+    scripts/verify.sh            # the proofs of the core and its host tests; needs no QEMU
+    scripts/check.sh             # everything: proofs, format, lints, and the image in QEMU
+
+`check.sh` prints one line for each step, and fails if any step fails. It takes a few minutes and starts at most two QEMU guests at once.
+
+The steps in QEMU need boot images of TF-A, U-Boot, Linux and a root file system. They are not in this repository, and no script makes them yet.
+`VERUSTY_STACK` names their folder, which has to hold `bl1.bin`, `bl2.bin`, `bl31.bin`, `bl32_extra2.bin`, `bl33.bin`, `Image` and `rootfs.cpio.gz`
+from a build of OP-TEE for QEMU `virt` (Armv8), and for the runs with OP-TEE also its `bl32.bin` and `bl32_extra1.bin`.
+
+[docs/THREADS.md](docs/THREADS.md) says what is proven, [docs/BOOT.md](docs/BOOT.md) how the image starts, and [docs/TESTING.md](docs/TESTING.md) how it is tested without Linux.
 
 ## Licence
 
