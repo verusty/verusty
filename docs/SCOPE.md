@@ -1,6 +1,6 @@
 # Verusty: scope estimate
 
-2026-12-27. First version, to be reviewed. Marks: **[M]** measured here, **[S]** read in source,
+2026-12-27. Second version, after reviews by codex and agy. Marks: **[M]** measured here, **[S]** read in source,
 **[E]** estimate or judgement.
 
 ## Goal
@@ -14,8 +14,9 @@ OP-TEE is the reference for interfaces and tests. Its C code is not what we veri
 | Question | Decision |
 |---|---|
 | TAs | Compatible at the source level, not the binary level. See [TA support](#ta-support) |
-| Keys | Held by a separate unprivileged crypto service |
-| First transport | OP-TEE's SMC interface through TF-A's `opteed`. FF-A follows right after the first TA, and shapes the core from the start |
+| Keys and storage | An unprivileged service outside the kernel, with **one instance per TA**. See [Keys and storage](#keys-and-storage) |
+| Algorithms | A reduced set at first. See [Algorithms](#algorithms) |
+| First transport | OP-TEE's SMC interface through TF-A's `opteed`. FF-A follows right after the first TA |
 | Kernel | New. Take methods and selected proofs from [verus-kernel](https://github.com/shpark/verus-embedded-os), not its core |
 | Linux driver, client library | The existing ones. Our own remain possible later |
 | First platform | QEMU `virt`, Armv8, GICv3. Base FVP second |
@@ -49,20 +50,20 @@ count skips as "not supported", never as passed.
 |---|---|
 | Linux to TEE, SMC | about 20 functions, several optional; 12 message commands |
 | TEE to Linux, RPC | 18 commands. A first version needs few: load a TA, allocate and free shared memory, wait, time |
-| TA to kernel | 67 system calls: 27 crypto, 13 storage, 27 other. The ELF loader has 9 to 11 more |
+| TA to kernel | 56 system calls: 27 crypto, 13 storage, 16 other. The ELF loader has 12 of its own |
 
 **OP-TEE's 83 published advisories**, grouped by title only, so approximate:
 
 | Area | Count | In Verusty [E] |
 |---|---|---|
 | Kernel boundary, memory, concurrency | 22 | Main target of the proofs |
-| Crypto code and its system calls | 17 | Out of the kernel |
+| Crypto code and its system calls | 17 | Out of the kernel, and confined to the instance of one TA |
 | Hardware, side channels, platforms | 16 | Mostly not covered by proofs |
-| TA loading and signatures | 12 | Parser unprivileged; the decision to accept a TA is proven |
+| TA loading and signatures | 12 | Parser unprivileged; which bytes may run is decided by a small verifier |
 | PKCS#11 TA | 10 | Confined to that TA |
 | Storage and rollback | 6 | Specified at that stage |
 
-Several of the recent ones are double fetches from shared memory, or races between open and close of
+The counts help to set priorities. They are no evidence that Verusty would have stopped these bugs. Several of the recent ones are double fetches from shared memory, or races between open and close of
 a session. So shared memory and concurrency must be in the model from the start.
 
 ## TA support
@@ -70,25 +71,53 @@ a session. So shared memory and concurrency must be in the model from the start.
 | Option | Kernel must provide | Verdict |
 |---|---|---|
 | Only new, native TAs | Our own small interface | Good first step, but almost no test of xtest can run |
-| **Source-compatible** | The same small interface; a port of `libutee` on top, in user space | **Chosen** |
-| Binary-compatible | All 67 calls exactly as OP-TEE has them, with crypto and storage in the kernel | Rejected |
+| **Source-compatible** | The same small interface; a port of OP-TEE's TA libraries on top, in user space | **Chosen** |
+| Binary-compatible | All 56 calls exactly as OP-TEE has them | Rejected |
 
 Reasons:
 
-1. **Tests.** xtest needs OP-TEE's test TAs. We have their source, so recompiling is enough.
+1. **Tests.** xtest needs OP-TEE's test TAs. We have their source.
 2. **A smaller kernel.** `libutee` is linked into each TA [S], so an existing binary contains OP-TEE's system calls.
-   Running it would fix 27 crypto and 13 storage calls in our specification. Behind `libutee` we are free to choose.
-3. **Less to trust.** Crypto moves to user space, where 17 of the 83 advisories would not reach the kernel.
-4. **Rust TAs too.** The Teaclave SDK in the OP-TEE tree builds on the same API [E: to be tried].
+   Running it would fix 27 crypto and 13 storage calls in our kernel's interface. Behind `libutee` we are free to choose.
+3. **Less to trust.** Crypto and storage move out of the kernel.
 
-`libutee` is about 8,400 lines of C [M]. Most of it can stay; what changes is the layer below it.
+**What has to be ported** [S]. `libutee` alone (8,400 lines) is not enough. TAs also link `libutils`, `libmbedtls` and `libdl`, and use OP-TEE's
+linker script and entry code. The Rust SDK (Teaclave) needs the same entry symbols and linker script.
+
+**Not supported at first:** shared libraries and `dlopen`, C++ exceptions, thread-local storage, subkeys, supplicant plugins, attestation, secure
+data path, fTPM. Each needs a decision before it is added. The list of supported tests names every excluded case.
 
 **What this gives up:** TAs that exist only as signed binaries do not run. If one turns out to be required, a compatibility
 layer can be added, but that should be a decision and not an accident.
 
-**Where keys live.** In OP-TEE the kernel holds key objects, and enforces that a key marked as not extractable
-stays hidden from its own TA. A crypto library inside the TA cannot enforce that. So a separate unprivileged crypto
-service holds the keys. It costs a switch of address space for each operation, which we must measure.
+## Keys and storage
+
+In OP-TEE the kernel holds the keys. In Verusty an unprivileged service does, and it also does storage, because GlobalPlatform treats
+a key in memory and a stored key as the same kind of object: a key can be stored without its bytes ever reaching the TA [S].
+
+**One instance per TA.** With one service for all, a single bug would expose the keys of every TA. So each TA has its own instance. The kernel tells the
+instance who calls, gives it only the storage key of its TA, and ends it with the TA.
+
+**What is promised:** the bytes of a key created inside the service, and marked as not extractable from the start, are not given to the TA.
+
+**What is not:** a key that the TA made or imported itself has been in its memory. The PKCS#11 TA generates some keys that way [S]. A bug in the service
+can expose the keys of its own TA.
+
+**Cost:** at least two switches of address space for each call, buffers that must be copied or mapped, memory for each instance, and time to start
+one. We measure an empty round trip at stage 2, before the interface is fixed.
+
+### Algorithms
+
+| When | Algorithms |
+|---|---|
+| First, to get the service working end to end | AES-GCM, SHA-256, HMAC, random numbers |
+| Then | ECDSA, ECDH, Ed25519, X25519, RSA; other modes of AES; the rest of SHA-2; SHA-3; SHA-1, for existing users |
+| When something needs them | CCM, XTS, SHAKE |
+| Left out | SM2, SM3, SM4, DES, 3DES, DSA, finite-field DH, MD5 |
+
+SM2/3/4, DES, 3DES, DSA and DH are about a fifth of OP-TEE's crypto code [M]. The saving in effort is smaller, since algorithms come from existing
+libraries. Without MD5, some checks of the PKCS#11 suite cannot pass. We do not claim full GlobalPlatform coverage. For comparisons, OP-TEE is to be
+built with the same set. Adding an algorithm must not change the kernel.
 
 ## Why a new kernel
 
@@ -96,74 +125,103 @@ service holds the keys. It costs a switch of address space for each operation, w
 kernel. Linux decides when it runs, and TAs come and go. The central state machine does not carry over.
 
 - **Take:** pinned toolchain, `--no-cheating`, mutation tests, QEMU harness, `TRUSTED.md`, independent audits.
-- **Adapt:** save and restore of the arm64 context; the model of the page table walk.
+- **Adapt:** save and restore of the arm64 context, extended by the floating-point registers that TAs use.
+- **Write new:** the model of page tables and TLB. The old one has no bit for secure and normal memory, no ASIDs, and flushes one core only.
 - **Leave:** scheduler, mutexes, queues, RISC-V, PMP, MPU.
 
 ## Architecture
 
-    Linux: libteec, tee-supplicant, optee driver        untrusted, hostile in the proofs
+Linux: libteec, tee-supplicant, optee driver        untrusted, hostile in the proofs
     ----------------------------------------------------------------------------------
     adapter: SMC first, then FF-A                       verified: validates and translates
-    core: sessions, threads, memory ownership, TAs      verified: does not know OP-TEE's format
+    core: threads, sessions, memory, TAs                verified: does not know OP-TEE's format
+    verifier: SHA-256, one signature scheme, key derivation   small, trusted
     arch: entry, context, page tables, TLB, GIC         verified in part, rest listed as trusted
     ----------------------------------------------------------------------------------
-    TAs + libutee | ELF loader | crypto | storage       unprivileged
+    TA + libraries | its key and storage service | ELF loader     unprivileged
 
-**To prove:**
+### Threads
 
-- Isolation: no TA and no normal-world caller reaches memory of the kernel or of another TA, except by an explicit grant.
-- Shared memory: its content may change at any time. Each value is read once into private memory, then checked and used.
-- Ownership: each page has one owner. It is cleared before it changes hands, and out of every TLB before it is reused.
-- Sessions: no use after close, for any interleaving of cores.
-- The adapter refuses malformed messages, and never panics on input from outside.
-- Only an accepted TA runs, under the identity that was accepted.
+A call can stop in the middle: for an interrupt of Linux, or to ask Linux for something (RPC). Linux resumes it, perhaps on another
+core, perhaps never, perhaps twice at once. This is the center of the model, and comes before anything else.
 
-**Not promised:** availability, since Linux decides when we run; side channels; faults injected into hardware; the
-correctness of TF-A, the CPU, or the crypto.
+- A thread is free, running on one core, or suspended for one stated reason. Only a suspended thread can be resumed, by one core, for that reason.
+- A suspended thread keeps its session, TA, memory and shared memory alive. Closing waits, or finishes later.
+- Every answer to an RPC is hostile input.
+- Registers of a TA, including floating point, never reach Linux.
+
+### Memory
+
+Secure and normal memory follow different rules:
+
+| | Secure memory | Normal memory shared with us |
+|---|---|---|
+| Owner | One: kernel, one TA instance, one service, or free | Always Linux, which can write at any time |
+| Before it changes hands | Cleared, and out of every TLB and instruction cache | Unmapped, and out of every TLB. Never cleared by us |
+| Mapped | By its owner | As normal memory only, while a call or registration uses it |
+
+There are two ways to use normal memory:
+
+- **Registered:** a range with a handle that Verusty chooses. SMC lets Linux choose a number, so the adapter keeps a table from that number to our handle.
+  Unregistering waits for users, because Linux frees the pages even if we refuse [S].
+- **Borrowed:** a checked physical range, for one call. SMC needs this: the first registration itself arrives in memory that is not registered [S].
+
+FF-A maps to the first, and also gives memory back in a separate step.
+
+## To prove
+
+1. **Threads:** the rules above, for any order of events on any number of cores.
+2. **Isolation:** no TA, service or caller from Linux reaches secure memory that it does not own. No usable old translation remains after memory changes hands.
+3. **Sessions:** no use after close, also for suspended threads.
+4. **Hostile input:** control data is copied once into private memory, then checked and used. Payload may change under us, and is only ever treated as
+   bytes. No input makes the kernel panic, also when memory runs out. Valid requests succeed when resources suffice.
+5. **Loading:** the code that runs is exactly the bytes that the verifier accepted, under the UUID that was signed. Bytes are copied before they are checked.
+   No page is both writable and executable.
+6. **Faults:** a TA that crashes ends alone, and everything it held is released.
+7. **Services:** the kernel tells an instance the true caller, and connects it to no other TA.
+
+**Trusted:** the models of the MMU, TLB, caches and exceptions; the assembly around the verified parts; the verifier's crypto; reads of shared memory by a
+primitive that may return anything; Verus, Z3 and rustc; TF-A; that TrustZone's memory filter keeps other bus masters out of secure memory.
+A file `TRUSTED.md` will list these with the code.
+
+**Not promised:** availability; side channels; faults injected into hardware; correctness of the crypto and of the ELF loader; protection of stored data against
+being deleted or replaced by an older version, since there is no RPMB; the claimed Linux user of a session, which only Linux vouches for.
 
 ## Stages
 
-Lines are verified executable code, without proofs. Hours are elapsed time of Claude sessions, without the time for human
-reviews and decisions.
+**One core first, but a model for many.** Stages 0 to 3 run with one core. The proofs treat several from the beginning.
 
-| | Stage | Done when | Lines [E] | Hours [E] |
+| | Stage | Done when |
+|---|---|---|
+| **P** | Thread proof, beside stage 0 | A small model proves: call, suspend, close at the same time, competing resumes on two cores, clean-up, reuse of the slot |
+| **0** | Boot | TF-A starts Verusty as BL32, gets its entry points, and Linux still boots |
+| **1** | Probe | The unmodified `optee` driver initialises, also a second time. That already includes opening a session that we refuse, and an empty cache of shared memory. Memory can be registered and released |
+| **2** | First TA | A `libteec` client calls a built-in TA that runs unprivileged. It is interrupted and resumed. The cost of a round trip to a second address space is measured |
+| | **Estimate again** | |
+| **3** | FF-A | The same client works through the driver's FF-A side with TF-A (`SPMC_AT_EL=1`): direct calls, sharing in fragments, resuming |
+| **4** | Core | Several cores and TAs at once, dynamic memory, isolation proven, tests that remap memory across cores |
+| **5** | Loading | The verifier works. Test TAs, recompiled, load through `tee-supplicant`. Goal: 1005, 1007-1010, 1012, 1016-1018, 1021, 1026, 1032, 1034, 1040, 1043, 5006 and the 17 arithmetic cases |
+| **6** | Keys | The service with the first set of algorithms, then the others. Goal: 1004, 1006, 1011, 1013, and the 4000 series as far as the algorithms allow |
+| **7** | Storage | In the same service. Goal: 8002 and 22 of the 23 cases of the 6000 series. 6024 needs RPMB |
+| **8** | Wider | Sockets, PKCS#11, the mbedTLS cases, Base FVP, RF-A in place of TF-A's BL31 |
+
+The case lists are goals from reading the tests [S], to be confirmed at each stage.
+
+**Effort.** Only the part up to the first TA is estimated, in elapsed hours of Claude sessions, without human reviews [E]:
+
+| P | 0 | 1 | 2 | Sum |
 |---|---|---|---|---|
-| 0 | Boot | TF-A starts Verusty as BL32, and Linux still boots | few | 2-6 |
-| 1 | Probe | The unmodified `optee` driver initialises; shared memory can be registered | 1,000 | 4-12 |
-| 2 | First TA | A `libteec` client calls a built-in TA; interrupts of Linux are served meanwhile | 1,500 | 8-24 |
-| 3 | FF-A | The same client works through the driver's FF-A side, with TF-A and with RF-A on QEMU | 1,000 | 10-40 |
-| 4 | Core | Several cores and TAs, dynamic memory, isolation proven | 3,000 | 15-40 |
-| 5 | Loading | Test TAs, recompiled, load through `tee-supplicant`. The 17 arithmetic cases and the client API case pass, and those of the 1000 series that need no internal service | 1,500 | 12-50 |
-| 6 | Crypto | 4000 series (30 cases) and 8000 series (5) | 500 | 8-30 |
-| 7 | Storage | 6000 series (23 cases), without RPMB | 1,500 | 10-40 |
-| 8 | Rest | Sockets (4 cases) and PKCS#11 (35) | few | 5-30 |
+| 4-15 | 2-6 | 4-12 | 10-30 | **20-63** |
 
-**Sum: about 10,000 lines of verified code, 30,000 to 50,000 lines of proof, 75 to 270 hours.** Stages 0 to 5 are the
-heart of the project: 50 to 170 hours.
+The first version gave 75 to 270 hours for everything. **That was too low, and is withdrawn.** It extrapolated from `verus-kernel`, which has one core, fixed page
+tables and almost no other software around it. It also left out most of the code outside the kernel. OP-TEE has about 5,700 lines for the crypto layer without the
+algorithms, 4,200 for storage without RPMB, and 4,000 for the ELF loader [M]. One reviewer guesses 200 to 600 hours for everything. The other sees no
+basis for any number. We estimate the rest after stage 2, from what stages P to 2 really took.
 
-**Basis.** `verus-kernel` has 6,100 lines in its core, with about 2 lines of specification and proof for each line of code by a
-rough count. Its 77 commits span 10.5 hours [M]. We assume 3 to 5 lines of proof for each line here, since concurrency and changing page
-tables are harder. The hours are extrapolated from that one project.
-
-**Where that basis is weak.** `verus-kernel` depends on almost no other system software, and Verusty does at every stage except stage 4: TF-A,
-U-Boot, Linux, `tee-supplicant`, the TA toolchain. An error there often shows as silence or a hang, in code that is not
-ours. A cycle is longer too: today, after the update, the build took about seven minutes and xtest five [M]. So the upper ends of
-those stages are about twice what the code alone would suggest. Stage 4 has few such dependencies, but the hardest proofs, and could
-also exceed its range. Measure stages 0 to 2, then estimate again.
-
-**SMC and FF-A.** SMC first, since it is what the tested QEMU stack uses, so only BL32 changes. FF-A second and early, for three reasons:
-
-- It is a second user of the core's memory interface. If only SMC existed for long, its habits would leak into the core.
-- RF-A has no dispatcher for OP-TEE, only FF-A [S].
-- The QEMU tree can already build it, with `SPMC_AT_EL=1` [S], so it needs no FVP.
-
-What FF-A adds [S]: with no hypervisor in the secure world, Verusty must itself be the SPMC, the secure world's partition manager. That means
-version and feature queries, discovery, message buffers, memory share and reclaim with descriptors that may come in
-fragments, and direct messages. In OP-TEE that file has 3,200 lines, against 700 for SMC. Much of it is for things we
-leave out at first: secure partitions, guests, notifications, and memory lending. The messages of OP-TEE inside are the same.
-
-From stage 1 the core therefore treats shared memory as FF-A does: a grant with a handle, which is shared, used and
-reclaimed, and cannot be reclaimed while in use. The SMC adapter maps OP-TEE's registration calls to that.
+**SMC first,** since the tested QEMU stack uses it and only BL32 changes. **FF-A next,** so that the core's memory interface has two users early.
+Without a hypervisor in the secure world, Verusty must then be the partition manager (SPMC) itself: discovery, message buffers, sharing with descriptors in
+fragments, direct messages. OP-TEE's file for it has 3,200 lines, against 700 for SMC. We leave out secure partitions, guests, notifications and lending at first.
+RF-A has no dispatcher for OP-TEE, only FF-A [S].
 
 ## Tests
 
@@ -172,18 +230,19 @@ The layers follow RF-A, which has unit tests on the host with a fake platform, a
 1. **Proofs**, with no `assume` or `admit` in the core, and mutation tests that plant bugs.
 2. **Host tests** of the core and adapter, with a fake platform.
 3. **Two-world tests:** a small normal-world program sends malformed and racing calls that Linux's driver never would.
-4. **xtest**, with a list of cases expected to pass at each stage, and all skips reported.
+4. **xtest**, with a list of cases expected to pass at each stage. Every case is passed, failed, or not supported, down to skipped subcases.
 5. **Reviews** by codex and agy: specifications, trusted parts, and agreement with the driver and TF-A.
 
 ## Main risks
 
 | Risk | Answer |
 |---|---|
-| The concurrency model turns out wrong late | Decide it before stage 1. Prove open against close of a session on two cores as an experiment |
+| The concurrency model turns out wrong late | Stage P, before stage 1 |
 | TLB and memory ordering: the proofs trust a model that is wrong | Small model, compared with the Arm manual; tests on FVP. QEMU hides such bugs |
 | Proofs become slow or unstable | Small modules, a time limit for each in CI |
-| A separate crypto service is too slow | Measure at stage 6 against OP-TEE |
+| One service per TA is too slow or too large | Measure the round trip at stage 2, and the whole at stage 6 against OP-TEE |
 | Time goes into other software, not into Verusty | A small normal-world program instead of Linux for daily work, booting in seconds; the full stack at the end of a stage. Pinned images of everything else, rebuilt only on purpose |
+| Work outside the kernel grows without notice | Count it for each stage, apart from verified code |
 | OP-TEE's interface moves | Pin versions; update on purpose |
 
 ## Platforms
@@ -193,6 +252,4 @@ The layers follow RF-A, which has unit tests on the host with a fake platform, a
 
 ## Next
 
-1. Review of this document by codex and agy.
-2. The concurrency model, tried on open against close of a session on two cores.
-3. Stage 0.
+Stage P and stage 0, side by side.
