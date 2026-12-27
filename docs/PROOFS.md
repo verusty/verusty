@@ -1,0 +1,181 @@
+# What is proven: an introduction
+
+A guided tour of the proofs in `crates/core`, for readers who know Rust but not Verus. [THREADS.md](THREADS.md) describes the design and lists every
+theorem. [TRUSTED.md](TRUSTED.md) lists what the proofs take for granted. In doubt, the source decides.
+
+In one sentence: **the code that keeps track of calls does only what a model allows, and in that model nothing is released while a call holds it, whatever Linux
+does and in whatever order.**
+
+**This is one part of a TEE, not a verified TEE.** The boot image does not use the verified code yet, and there are no trusted applications (TAs) that it could protect.
+We proved this part first because the rest is built on it.
+
+## The problem
+
+A call from Linux into a TA can stop in the middle: because an interrupt for Linux arrives, or because the TA needs something from Linux, such as a file. Linux resumes
+it later. Meanwhile it may do anything else, and it may be hostile:
+
+- resume the call on another core, twice at once, or never
+- close the session that the call uses, or take back memory that it reads
+- start new calls until every slot is taken
+
+A mistake here can become a use after free in the kernel of the secure world.
+
+Some words that we need:
+
+- A **thread** is a call that has begun and is not complete. It occupies one of a fixed number of **slots**.
+- A **ticket** is the number that Linux gets when a thread stops, and with which it resumes the thread.
+- An **object** is a session, a TA in memory, or registered memory: memory of Linux that TAs may use.
+- A **handle** is the number by which Linux names an object.
+- A **pin** records that a thread uses an object. The kernel has to ask for it first. We then say that the thread *holds* the object.
+
+## Reading Verus
+
+Verus checks Rust code against annotations, in a run of its own (`cargo verus`). An ordinary build ignores them, and Verus adds no checks to the binary.
+The contract of a function has two parts: `requires`, what the caller must provide, and `ensures`, what then holds.
+
+| Kind | Runs? | Purpose |
+|---|---|---|
+| `fn` | yes | Ordinary code. Verus proves that it meets its contract |
+| `spec fn` | no | A mathematical definition |
+| `proof fn` | no | A theorem: if `requires` holds, then `ensures` holds. The body is the proof |
+
+- `old(self)` and `final(self)` are the state before and after a `&mut self` method. `self@` is the mathematical value that a structure stands for.
+- `int`, `nat` and `Seq` are mathematical and unbounded.
+- `a is Resume` says that the enum `a` has this variant, `a->Resume_ticket` is a field of that variant, and `-> (out: Out)` gives the result a name.
+- `==>` is "implies", `&&&` and `|||` are "and" and "or" at the start of a line, `forall` and `exists` have their usual meaning.
+- `#[trigger]` helps the prover to use a `forall`. It does not change the meaning.
+
+To follow a claim, read its `requires` and `ensures`, and the definitions that they use. The bodies of proofs can be skipped, since Verus checks them.
+
+Without being asked, Verus also proves for all `fn` that arithmetic does not overflow, that no index is out of bounds, and that loops end.
+
+## How the proof is built
+
+| Layer | File | Content |
+|---|---|---|
+| Model | [`model.rs`](../crates/core/src/model.rs) | What may happen. **Read this one** |
+| Invariant | [`invariant.rs`](../crates/core/src/invariant.rs) | What is true in every state that can be reached |
+| Theorems | [`theorems.rs`](../crates/core/src/theorems.rs) | What we want to be true. **Read the statements** |
+| Runs | [`runs.rs`](../crates/core/src/runs.rs) | That the model can do its work |
+| Code | [`thread.rs`](../crates/core/src/thread.rs) | What will run in the kernel |
+| Trial | [`route.rs`](../crates/core/src/route.rs) | How the code can go under a lock on real cores |
+
+**1. The model.** `State` holds cores, threads and objects: sessions, TA instances and registered memory. `step(s, e, out, z)` says whether event `e` in state `s` may be
+answered with `out` and lead to state `z`. An `Execution` starts with everything free and takes any number of steps. One step is what one core does while it
+holds a lock on the table. The kernel will have to provide that lock. Nothing limits which core takes the next step, so **every interleaving is an execution**, on any number of cores.
+
+**2. The theorems** hold for the model. Some speak about every state of an `Execution`. Others speak about one step from any state with the
+invariant `inv`, and `reachable_states_are_sound` says that every state that can be reached has it.
+
+**3. The code follows the model.** This is the contract of `Table::step`, the only public function that changes the table:
+
+```rust
+pub fn step(&mut self, e: Event) -> (out: Out)
+    requires
+        old(self).wf(),
+    ensures
+        final(self).wf(),
+        step(old(self)@, e, out, final(self)@),
+```
+
+The `step` in the last line is that of the model. `wf` says that the table is sound. `Table::new` establishes it, for at most 1023 threads and 1023 objects, and each step keeps it. There is
+no condition on `e`: **the code takes any event with any arguments.** `Table::new` also gives a state from which an `Execution` may start. So the steps of the code, one after the other,
+are an `Execution`, and the theorems hold for them.
+
+## One theorem, read slowly
+
+Linux can call "resume" twice with the same ticket, on two cores at the same time. This says what happens then. We left out the
+conditions that both cores exist and run nothing:
+
+```rust
+pub proof fn competing_resumes_have_one_winner(..)
+    requires
+        inv(s),
+        a is Resume,
+        b is Resume,
+        a->Resume_ticket == b->Resume_ticket,
+        s.ticket_fits(a->Resume_ticket),
+        ..
+        step(s, a, out_a, y),
+        step(y, b, out_b, z),
+    ensures
+        out_a is Resumed,
+        out_b is Refused,
+        z == y,
+```
+
+In words: take any sound state, and two resumes `a` and `b` with one valid ticket. `a` leads from `s` to `y`, and `b` from there to `z`. Then `a` succeeds, `b` is refused,
+and the refusal changes nothing. "At the same time" becomes "one after the other", since a core takes a step only while it holds the lock.
+
+It says nothing about steps of other cores in between. `ticket_works_once` covers that for whole executions: if a ticket works twice, its slot was resumed at least 4,194,304
+times from the first use on, that one included. That limit is real, and comes from the 32-bit register that carries the ticket.
+
+## One run, step by step
+
+Theorems of the form "nothing bad happens" would also hold for a system that refuses everything. So `runs.rs` proves that complete runs work. This is
+`run_close_while_suspended`, after thread A has started on core 0 and has made a TA, a session and a piece of registered memory, which it holds:
+
+| Core | Event | Answer |
+|---|---|---|
+| 0 | A stops for an interrupt | Suspended, with ticket *a* |
+| 0 | Linux starts another call, thread B | Started |
+| 0 | B unregisters the memory | Closing has begun. Nobody new gets in |
+| 0 | B wants to release it | **Refused: in use.** A still needs it |
+| 0 | B stops, to wait | Suspended, with ticket *b* |
+| 1 | Linux resumes A with *a*, on the other core | Resumed. A still has its memory |
+| 0 | Linux resumes with *a* again | **Refused: bad ticket** |
+| 1 | A stops using the memory | Done, and B is the one to wake |
+| 0 | Linux resumes B with *b* | Resumed |
+| 0 | B releases the memory | Released. Only now may Linux have it back |
+| 0 | B tries the old handle | **Refused: bad handle** |
+| 0 | B ends | Its slot is free |
+
+The other runs show a slot that is used again, a TA that crashes while another call waits for it, and a TA that ends with its last session.
+
+## What the theorems give
+
+The theorems behind each answer are listed in [THREADS.md](THREADS.md#the-theorems).
+
+| Question | Answer |
+|---|---|
+| Can one thread run on two cores? | No |
+| Can a resume go wrong? | Only a suspended thread is resumed, and it goes on with all that it held. Every other resume changes nothing |
+| Can something be released while a thread holds it? | No, not even while the thread is suspended. It can be closed meanwhile, and a TA can crash while the thread is not inside it |
+| Can something be released twice, or used after its release? | Each object is released at most once. An old handle is refused, until 4,194,304 objects were released at its place in the table |
+| Can two threads be inside one TA? | No, also not while one of them is suspended |
+| What does a crash of a TA do? | Its sessions lose it at once, and nobody enters it again. Its memory stays until the last user has left |
+| Can Linux confuse it with strange arguments? | Every event gets an answer. A refused one changes nothing and states a true reason. An accepted one changes only its own core, one thread and one object; a crash also changes the sessions of the TA |
+| Does anything leak? | A free slot holds nothing. An object that is being made or closed always has a thread that holds it, and a live TA has such a thread or a session. If Linux never resumes that thread, the object stays |
+| Does it do anything useful? | Events that make sense are not refused, and four complete runs are proven to work |
+
+## What is not proven
+
+- **That the kernel uses it well.** It must pin what it touches, and ask before it enters a TA. Without a pin nothing is promised. This kernel does not exist yet.
+- **That anything ends.** Linux can leave a call suspended for ever. Its slot and all it holds are then lost until the next start, and whoever waits for them waits on. Two calls can also
+  wait for each other for ever; the kernel must avoid that.
+- **That the right process gets the answer.** Linux can resume a call that belongs to another of its processes. The call is safe, but Linux can deliver the result to anyone.
+- **What is in registers and memory.** The model knows who may use something, not what it contains.
+- **Several real cores.** `route.rs` proves this for a small trial: two cores, two threads, and a lock that gives up when it is taken. The real lock is still to come.
+- **The boot image.** `crates/image` is ordinary, tested code. See [BOOT.md](BOOT.md) and [TESTING.md](TESTING.md).
+
+[THREADS.md](THREADS.md#what-is-not-proven) has the details, and what must be done for real cores.
+
+## Why believe the statements
+
+Verus checks proofs, not whether the statements say the right thing. We did three things about that:
+
+- **An independent review** of the first version, by an AI agent that had not written it. It found that two calls could have been inside one TA, and that nothing said a
+  suspended call is recorded with the reason that it stated. Both are fixed and are theorems now.
+- **113 planted bugs**, one at a time in a copy: in the code, in the model and in the trial with the lock. For example, a resume of a running thread, a forgotten pin, or
+  a release while others use the object. Verification failed for each. This shows that contracts, invariant and theorems notice such mistakes, not that they notice all. The script for this is not in the repository yet.
+- **Tests of the compiled code**, among them a million random hostile events.
+
+No human expert has reviewed the statements yet. If you read them and find one that says too little, please open an issue.
+
+## Checking it yourself
+
+    scripts/install-verus.sh     # once: the pinned Verus
+    scripts/verify.sh            # about two and a half minutes, with less than 5 GB of memory
+
+The script first searches the source for ways around the proof, such as `assume`. It verifies the crate, and then twice more with Verus' own ban on such escapes: for the host and
+for the bare-metal target. Then it runs the tests. To see a proof fail, change a line in `thread.rs`, for instance let `Exit` ignore what the thread holds, and run it again.

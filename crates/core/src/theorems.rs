@@ -167,8 +167,8 @@ proof fn only_a_resume_counts(s: State, e: Event, out: Out, z: State, t: int)
 {
 }
 
-/// A ticket works once. If it works again, then the slot was resumed at least 2^22 times in
-/// between: 32 bits cannot tell more suspensions apart.
+/// A ticket works once. If it works again, then the slot was resumed at least 2^22 times from
+/// the first use on, that one included: 32 bits cannot tell more suspensions apart.
 pub proof fn ticket_works_once(x: Execution, i: int, j: int)
     requires
         x.valid(),
@@ -1542,6 +1542,21 @@ pub proof fn free_ta_can_be_entered(s: State, core: usize, t: usize, o: usize, o
         forall|out2: Out, y: State| #[trigger] step(z, Event::LeaveTa { core, obj: o }, out2, y) ==> out2 is Left,
 {
     assert(z.holds(t as int, o as int));
+}
+
+/// Whoever is inside a TA can always leave it, also after a suspension and after the last call.
+pub proof fn ta_can_be_left(s: State, core: usize, t: usize, o: usize, out: Out, z: State)
+    requires
+        inv(s),
+        step(s, Event::LeaveTa { core, obj: o }, out, z),
+        core < s.cores.len(),
+        s.cores[core as int] == Some(t),
+        s.is_obj(o as int),
+        s.objs[o as int].inside == Some(t),
+    ensures
+        out is Left,
+        z.objs[o as int].inside is None,
+{
 }
 
 /// The crash of a TA can always be reported by the thread inside, in every phase of the TA.

@@ -2,6 +2,8 @@
 
 `crates/nwtest` is a small normal-world program. TF-A starts it in place of U-Boot, at EL1. It sends SMCs that a well-behaved
 driver never would, prints one result for each test on the first serial port, and powers the machine off. A run takes about a second.
+Start-up code and exception vectors come from `aarch64-rt`, the console from `arm-pl011-uart`, the power-off from `smccc`. The SMC under test is our own code,
+because no crate sets and checks all registers around it.
 
     . scripts/env.sh
     scripts/test-nw.py                                   # the original OP-TEE, to check the program itself
@@ -36,5 +38,6 @@ For OP-TEE the runner does not judge x1 to x3 beyond the defined results, nor th
 that change state or could start a core. The message calls have their own tests with chosen pointers.
 
 **Not covered:** several cores, power functions other than the power-off (`run-qemu.py --power-cycle` has them, see BOOT.md), interrupts during a call, calls that suspend, SVE registers,
-system registers not in the list. A single function number that misbehaves is found only if a test names it or the random calls hit it. The program runs without MMU and
+system registers not in the list. An exception in the program itself is reported only while its stack is usable; otherwise the run ends
+at the time limit. A single function number that misbehaves is found only if a test names it or the random calls hit it. The program runs without MMU and
 caches, which QEMU does not mind. Real hardware would need cache maintenance for shared memory.

@@ -177,11 +177,11 @@ Outside the verified core we use the crates that RF-A uses, instead of writing o
 |---|---|
 | Console | `arm-pl011-uart` |
 | System registers | `arm-sysregs` |
-| Test program: start-up, SMC, PSCI | `aarch64-rt`, `smccc`, `arm-psci` |
+| Test program: start-up, SMC, PSCI | `aarch64-rt`, `smccc` (`arm-psci` has only the types of PSCI, and makes no calls) |
 | Interrupts, timer (stage 2) | `arm-gic`, `arm-generic-timer` |
 | FF-A (stage 3) | `arm-ffa` |
 
-A crate that runs in the secure world is trusted code: its version is pinned, and `TRUSTED.md` names it. The core itself depends only on `vstd`. Page tables, and the checks
+A crate that runs in the secure world is trusted code: its version is pinned, and [TRUSTED.md](TRUSTED.md) names it. The core itself depends only on `vstd`. Page tables, and the checks
 of what Linux sends, stay in verified code. If `arm-ffa` decodes messages, a proof must hold for whatever it returns, and it must be shown not to panic.
 
 ## To prove
@@ -198,7 +198,7 @@ of what Linux sends, stay in verified code. If `arm-ffa` decodes messages, a pro
 
 **Trusted:** the models of the MMU, TLB, caches and exceptions; the assembly around the verified parts; the verifier's crypto; reads of shared memory by a
 primitive that may return anything; Verus, Z3 and rustc; TF-A; that TrustZone's memory filter keeps other bus masters out of secure memory.
-A file `TRUSTED.md` will list these with the code.
+[TRUSTED.md](TRUSTED.md) lists what applies to the code so far.
 
 **Not promised:** availability; side channels; faults injected into hardware; correctness of the crypto and of the ELF loader; protection of stored data against
 being deleted or replaced by an older version, since there is no RPMB; the claimed Linux user of a session, which only Linux vouches for.
@@ -268,4 +268,4 @@ The layers follow RF-A, which has unit tests on the host with a fake platform, a
 
 ## Next
 
-Stage P and stage 0, side by side.
+Stages P and 0 are done, on QEMU. Together they took about 4 hours [M], where we had estimated 6 to 21. Next is stage 1.

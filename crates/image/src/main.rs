@@ -8,6 +8,7 @@
 mod arch;
 mod console;
 
+use arm_sysregs::el1::registers::SctlrEl1;
 use console::println;
 use core::arch::global_asm;
 
@@ -15,10 +16,18 @@ use core::arch::global_asm;
 const CORES: usize = 32;
 const STACK_SIZE: usize = 16 * 1024;
 
-/// SCTLR_EL1: MMU and both caches off, little endian, no pointer authentication. Set are the bits that are
-/// reserved as one in Armv8.0 (29, 28, 23, 22, 20, 11), and the alignment checks for data (1)
-/// and for sp at EL1 (3) and EL0 (4).
-const SCTLR: u64 = 0x30d0_0800 | 1 << 1 | 1 << 3 | 1 << 4;
+/// MMU and both caches off, little endian, no pointer authentication. Set are the bits that are
+/// reserved as one in Armv8.0, and the alignment checks for data and for sp at EL1 and EL0.
+const SCTLR: u64 = SctlrEl1::LSMAOE
+    .union(SctlrEl1::NTLSMD)
+    .union(SctlrEl1::SPAN)
+    .union(SctlrEl1::EIS)
+    .union(SctlrEl1::TSCXT)
+    .union(SctlrEl1::EOS)
+    .union(SctlrEl1::A)
+    .union(SctlrEl1::SA)
+    .union(SctlrEl1::SA0)
+    .bits();
 
 /// The answer to a function that we do not know, as the SMC calling convention defines it.
 const SMC_UNKNOWN_FUNCTION: u32 = 0xffff_ffff;

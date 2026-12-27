@@ -74,7 +74,7 @@ In `theorems.rs`. "Always" means: in every reachable state, or at every step fro
 | **1** `one_core_one_thread` | A thread runs on at most one core, a core runs at most one thread |
 | **2** `only_suspended_threads_resume` | A resume succeeds only for a suspended thread, with its current ticket. The thread keeps all it held, and gets the reason with which it stopped |
 | `competing_resumes_have_one_winner` | Of two resumes with one valid ticket, one directly after the other, the first succeeds and the second changes nothing |
-| `ticket_works_once` | If a ticket works twice in one execution, its slot was resumed at least 2^22 times in between |
+| `ticket_works_once` | If a ticket works twice in one execution, its slot was resumed at least 2^22 times from the first use on, that one included |
 | `serial_counts_resumes` | The serial number of a slot is the number of its resumes |
 | `numbers_fill_the_register` | Index and serial number use all 32 bits, so 2^22 is the most that the register allows |
 | **3** `held_objects_exist` | What a thread uses is not free, and only running or suspended threads use anything |
@@ -106,7 +106,7 @@ In `theorems.rs`. "Always" means: in every reachable state, or at every step fro
 | `nothing_is_forgotten` | A new or closing object has a user, and a live instance has a user or a session |
 | `idle_system_holds_no_remains` | When no call is open, only live objects are left, and no instance without a session |
 | **7** `run_close_while_suspended`, `run_slot_is_used_again`, `run_crash_while_another_waits`, `run_ta_ends_with_its_last_session` | In `runs.rs`: complete runs with the answers they must get, for any large enough system. The second is for exactly two threads, so that the slot must be used again |
-| `call_starts_if_a_slot_is_free`, `valid_resume_succeeds`, `thread_can_always_stop`, `call_can_end`, `object_can_be_made`, `new_object_can_be_completed`, `live_object_can_be_used`, `instance_of_session_can_be_used`, `free_ta_can_be_entered`, `crash_is_accepted`, `user_can_leave`, `live_object_can_be_closed`, `last_user_can_release` | Valid events are not refused: one theorem for each event that changes something |
+| `call_starts_if_a_slot_is_free`, `valid_resume_succeeds`, `thread_can_always_stop`, `call_can_end`, `object_can_be_made`, `new_object_can_be_completed`, `live_object_can_be_used`, `instance_of_session_can_be_used`, `free_ta_can_be_entered`, `ta_can_be_left`, `crash_is_accepted`, `user_can_leave`, `live_object_can_be_closed`, `last_user_can_release` | Valid events are not refused: one theorem for each event that changes something |
 
 **The code** is `Table::step` in `thread.rs`: fixed arrays, no allocation, no waiting. It accepts every event in every state that it can reach itself, does exactly
 what `model::step` allows, and cannot panic. Nothing in the crate is assumed. The proofs are

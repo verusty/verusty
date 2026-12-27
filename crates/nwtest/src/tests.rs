@@ -66,8 +66,8 @@ const fn yielding(owner: u64, func: u64) -> u64 {
     owner << 24 | func
 }
 
-const PSCI_VERSION: u64 = 0x8400_0000;
-const SMCCC_VERSION: u64 = 0x8000_0000;
+const PSCI_VERSION: u64 = smccc::psci::PSCI_VERSION as u64;
+const SMCCC_VERSION: u64 = smccc::arch::SMCCC_VERSION as u64;
 
 const CALLS_COUNT: u64 = fast(OWNER_API, 0xff00);
 const CALLS_UID: u64 = fast(OWNER_API, 0xff01);

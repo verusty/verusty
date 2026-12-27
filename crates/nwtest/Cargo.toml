@@ -9,6 +9,12 @@ license.workspace = true
 # Expect Verusty at stage 0, which knows no function. Without it: the original OP-TEE.
 expect-stage0 = []
 
+[dependencies]
+aarch64-rt = { workspace = true, features = ["el1", "exceptions"] }
+arm-pl011-uart.workspace = true
+arm-sysregs.workspace = true
+smccc.workspace = true
+
 [[bin]]
 name = "nwtest"
 test = false

@@ -9,7 +9,7 @@ answers every SMC with "unknown function". The code is in `crates/image`.
 |---|---|
 | `0x0e000000`, 1 MB | TF-A: mailbox, BL2, BL31 |
 | `0x0e100000`, 15 MB | Verusty, all of it. TF-A enters at the first byte |
-| `0x09040000` | Secure UART, a PL011: our console |
+| `0x09040000` | Secure UART, a PL011: our console, through `arm-pl011-uart` |
 | from `0x40000000` | Normal memory. Not used at this stage |
 
 `link.ld` fixes the address, so there is nothing to relocate. The order is code, constants, data, `.bss`, stacks. `.bss` is cleared by the entry code,
@@ -77,13 +77,16 @@ Nothing in this crate is verified. We rely on:
 
 - TF-A: that it loads the whole image, enters as above, keeps the worlds' registers apart as in the table, and gives us one entry at a time on each core
 - `entry.S`, the linker script and `mkimage.py`, and the `unsafe` blocks in `arch.rs` and `console.rs`
+- the crates `arm-pl011-uart` and `arm-sysregs`, and what they depend on. `Cargo.toml` pins their versions, `Cargo.lock` those of the rest
+- that `arm-pl011-uart` works when several cores use the device at once. It asks for a single owner, and without a lock we cannot give it one.
+  We rely on it doing nothing but single loads and stores of device registers
 - the hardware: that the normal world reaches neither our memory nor the secure UART
 - rustc and its `core` library, that they emit no floating-point, atomic or unaligned access for this target
 
 ## Try it
 
     . scripts/env.sh
-    cargo build -p verusty --target aarch64-unknown-none-softfloat
+    cargo build --locked -p verusty --target aarch64-unknown-none-softfloat
     scripts/run-qemu.py target/aarch64-unknown-none-softfloat/debug/verusty
     scripts/run-qemu.py --optee        # the same stack with OP-TEE, as a control
 

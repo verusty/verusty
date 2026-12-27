@@ -10,7 +10,7 @@ src=crates/core/src
 doc=docs/THREADS.md
 target=aarch64-unknown-none-softfloat
 # Raise this as the crate grows. Fewer means that something was left out.
-min_verified=170
+min_verified=172
 
 # Anything that Verus would believe without a proof. A line that is only a comment does not count.
 if grep -rnE '\b(assume|admit|assume_new|assume_new_fallback)[[:space:]]*\(|\baxiom\b|external_body|external_fn_specification|external_type_specification|external_trait|assume_specification|verifier::external|verifier\(external|assume_termination|no_decreases|may_not_terminate|not\(verus|\bunsafe\b' \

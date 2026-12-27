@@ -9,28 +9,57 @@ mod framework;
 mod smc;
 mod tests;
 
+use aarch64_rt::{entry, exception_handlers, ExceptionHandlers, RegisterStateRef};
+use arm_sysregs::el1::accessors::{read_esr_el1, read_far_el1};
 use console::println;
+use smccc::{psci, Smc};
 
-const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
-
-/// Called from the entry code with a stack and cleared .bss.
-#[no_mangle]
-extern "C" fn nwtest_main() -> ! {
+// 64 KB of stack. The entry code of the crate also clears .bss and lets EL1 use the floating-point
+// registers, which `arch::smc` needs. TF-A has masked all interrupts, and they stay so.
+entry!(main, 16);
+fn main(_: u64, _: u64, _: u64, _: u64) -> ! {
     framework::run_all(tests::TESTS);
     power_off()
 }
 
 fn power_off() -> ! {
-    arch::plain_smc(PSCI_SYSTEM_OFF);
+    let result = psci::system_off::<Smc>();
     // The runner waits for QEMU to end, so coming back here ends in its time limit.
-    println!("nwtest: panic SYSTEM_OFF returned");
-    arch::halt()
+    println!("nwtest: panic SYSTEM_OFF returned {result:?}");
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// Every unexpected exception ends the run: the state after it is not worth testing.
-#[no_mangle]
-extern "C" fn nwtest_exception(esr: u64, elr: u64, far: u64, vector: u64) -> ! {
-    println!("nwtest: panic exception vector={vector} esr={esr:#x} elr={elr:#x} far={far:#x}");
+/// The report uses the stack of the program. Without a usable one there is no report, and the runner
+/// stops the run at its time limit.
+struct Exceptions;
+exception_handlers!(Exceptions);
+
+impl ExceptionHandlers for Exceptions {
+    extern "C" fn sync_current(state: RegisterStateRef) {
+        exception("synchronous", &state)
+    }
+    extern "C" fn irq_current(state: RegisterStateRef) {
+        exception("IRQ", &state)
+    }
+    extern "C" fn fiq_current(state: RegisterStateRef) {
+        exception("FIQ", &state)
+    }
+    extern "C" fn serror_current(state: RegisterStateRef) {
+        exception("SError", &state)
+    }
+    // Nothing runs at EL0, so the others keep the panic that the crate gives them.
+}
+
+fn exception(kind: &str, state: &RegisterStateRef) -> ! {
+    println!(
+        "nwtest: panic exception {kind} esr={:#x} elr={:#x} far={:#x}",
+        read_esr_el1().bits(),
+        state.elr,
+        read_far_el1().bits()
+    );
     power_off()
 }
 

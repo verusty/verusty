@@ -26,7 +26,8 @@ The steps in QEMU need boot images of TF-A, U-Boot, Linux and a root file system
 `VERUSTY_STACK` names their folder, which has to hold `bl1.bin`, `bl2.bin`, `bl31.bin`, `bl32_extra2.bin`, `bl33.bin`, `Image` and `rootfs.cpio.gz`
 from a build of OP-TEE for QEMU `virt` (Armv8), and for the runs with OP-TEE also its `bl32.bin` and `bl32_extra1.bin`.
 
-[docs/THREADS.md](docs/THREADS.md) says what is proven, [docs/BOOT.md](docs/BOOT.md) how the image starts, and [docs/TESTING.md](docs/TESTING.md) how it is tested without Linux.
+[docs/PROOFS.md](docs/PROOFS.md) introduces the proofs for readers new to Verus, [docs/THREADS.md](docs/THREADS.md) has the design and all theorems, and
+[docs/TRUSTED.md](docs/TRUSTED.md) what is taken for granted. [docs/BOOT.md](docs/BOOT.md) how the image starts, and [docs/TESTING.md](docs/TESTING.md) how it is tested without Linux.
 
 ## Licence
 

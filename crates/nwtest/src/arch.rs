@@ -1,55 +1,9 @@
-//! Entry code, exception vectors, and the SMC instruction with all registers under control.
+//! The SMC instruction with all registers under control.
 //!
 //! The MMU stays off, so all memory is Device memory. The target forbids unaligned accesses.
-use core::arch::{asm, global_asm, naked_asm};
+use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
-
-global_asm!(
-    r#"
-    .section .text.boot, "ax"
-    .global _start
-_start:
-    msr     daifset, #0xf
-    ldr     x9, =__stack_top
-    mov     sp, x9
-    adr     x9, vectors
-    msr     vbar_el1, x9
-    // Let EL1 use the floating-point registers, only for the checks in smc_all_registers.
-    mov     x9, #(3 << 20)
-    msr     cpacr_el1, x9
-    isb
-    ldr     x9, =__bss_start
-    ldr     x10, =__bss_end
-1:  cmp     x9, x10
-    b.hs    2f
-    stp     xzr, xzr, [x9], #16
-    b       1b
-2:  bl      nwtest_main
-    b       .
-
-    .macro  vector n
-    .balign 0x80
-    mov     x3, #\n
-    b       exception
-    .endm
-
-    .balign 0x800
-vectors:
-    .irp    n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-    vector  \n
-    .endr
-
-exception:
-    // The old stack pointer may be what went wrong.
-    ldr     x9, =__exception_stack_top
-    mov     sp, x9
-    mrs     x0, esr_el1
-    mrs     x1, elr_el1
-    mrs     x2, far_el1
-    b       nwtest_exception
-"#
-);
 
 /// General registers around an SMC. The assembly relies on x being first.
 #[repr(C, align(16))]
@@ -221,6 +175,8 @@ unsafe extern "C" fn smc_all_registers() {
 ///
 /// The MMU, pointer authentication and the timers are off here, so the patterns have no effect. TF-A
 /// saves some of these registers; the timers and the keys are kept by nobody, so BL32 must not touch them.
+///
+/// Not through `arm-sysregs`: it has no accessor for the upper half of the APGA key.
 macro_rules! system_registers {
     ($($name:literal, $register:literal $(= $value:expr)?, $mask:expr;)*) => {
         pub const SYSTEM_NAMES: &[&str] = &[$($name),*];
@@ -311,18 +267,5 @@ pub fn smc(before: &Regs, system_pattern: impl Fn(u32) -> u64) -> After {
             system_before,
             system: read_system(),
         }
-    }
-}
-
-/// An SMC without any check, for the way out.
-pub fn plain_smc(fid: u64) {
-    // SAFETY: only used for SYSTEM_OFF, which does not come back.
-    unsafe { asm!("smc #0", inout("x0") fid => _, clobber_abi("C")) }
-}
-
-pub fn halt() -> ! {
-    loop {
-        // SAFETY: waits.
-        unsafe { asm!("wfi") }
     }
 }
