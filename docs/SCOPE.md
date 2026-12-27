@@ -16,7 +16,7 @@ OP-TEE is the reference for interfaces and tests. Its C code is not what we veri
 | TAs | Compatible at the source level, not the binary level. See [TA support](#ta-support) |
 | Keys and storage | An unprivileged service outside the kernel, with **one instance per TA**. See [Keys and storage](#keys-and-storage) |
 | Algorithms | A reduced set at first. See [Algorithms](#algorithms) |
-| First transport | OP-TEE's SMC interface through TF-A's `opteed`. FF-A follows right after the first TA |
+| First transport | OP-TEE's SMC interface through TF-A's `opteed`. FF-A follows right after the first TA: first with Verusty as its own partition manager, later also as a partition under one at S-EL2 |
 | Kernel | New. Take methods and selected proofs from [verus-kernel](https://github.com/shpark/verus-embedded-os), not its core |
 | Linux driver, client library | The existing ones. Our own remain possible later |
 | First platform | QEMU `virt`, Armv8, GICv3. Base FVP second |
@@ -184,10 +184,34 @@ Outside the verified core we use the crates that RF-A uses, instead of writing o
 A crate that runs in the secure world is trusted code: its version is pinned, and [TRUSTED.md](TRUSTED.md) names it. The core itself depends only on `vstd`. Page tables, and the checks
 of what Linux sends, stay in verified code. If `arm-ffa` decodes messages, a proof must hold for whatever it returns, and it must be shown not to panic.
 
+## Security goal
+
+*Draft of 2026-12-27, after a comparison with [Komodo](https://doi.org/10.1145/3132747.3132782) (SOSP 2017). Nothing here is proven yet.*
+
+For each TA, against Linux and all other TAs working together, over any order of steps on any number of cores:
+
+- **Integrity:** no step made for somebody else changes the memory or the saved registers of the TA. They reach it only through inputs that it takes:
+  parameters, shared memory, answers to RPCs. When it is resumed, its registers are what they were.
+- **Confidentiality:** take two executions that differ only in what the TA keeps secret. If the same is released in both, Linux and the other TAs see the same in both.
+
+**What is released** is one function in the specification, never an axiom: what the TA returns or writes to shared memory; that it stops, and why; its RPCs; which TAs, sessions and threads
+exist, with tickets and handles; memory sizes; refusals such as "in use". What is not on the list must not depend on a secret.
+
+**What Linux sees** is the result registers, normal memory, and floating-point and SVE registers. TF-A restores the other general registers, and is trusted for that.
+
+**What the proof needs first:** an owner for each thread, session, instance and page, which the model does not have yet; and a fixed or released choice wherever the model says "any free slot".
+We also prove that the assumptions of each top-level theorem can be met, by two executions with different secrets, and that each step gives back what the next one assumes.
+
+**To keep the later proof cheap,** the kernel follows four rules from the first TA on: everything that Linux gets leaves through one place in the code; each page, thread, session and instance
+records its owner; secure memory is cleared when it is freed; floating-point and SVE registers are saved and cleared before Linux runs.
+
+This does not cover a TA that gives its own secrets away, nor what is listed below as trusted or not promised.
+
 ## To prove
 
 1. **Threads:** the rules above, for any order of events on any number of cores.
 2. **Isolation:** no TA, service or caller from Linux reaches secure memory that it does not own. No usable old translation remains after memory changes hands.
+   Secure memory is cleared before its next owner can read it.
 3. **Sessions:** no use after close, also for suspended threads.
 4. **Hostile input:** control data is copied once into private memory, then checked and used. Payload may change under us, and is only ever treated as
    bytes. No input makes the kernel panic, also when memory runs out. Valid requests succeed when resources suffice.
@@ -214,12 +238,14 @@ being deleted or replaced by an older version, since there is no RPMB; the claim
 | **1** | Probe | The unmodified `optee` driver initialises, also a second time. That already includes opening a session that we refuse, and an empty cache of shared memory. Memory can be registered and released |
 | **2** | First TA | A `libteec` client calls a built-in TA that runs unprivileged. It is interrupted and resumed. The cost of a round trip to a second address space is measured |
 | | **Estimate again** | |
-| **3** | FF-A | The same client works through the driver's FF-A side with TF-A (`SPMC_AT_EL=1`): direct calls, sharing in fragments, resuming |
+| **3b** | FF-A, alone | Verusty is the partition manager itself. The same client works through the driver's FF-A side with TF-A (`SPMC_AT_EL=1`): direct calls, sharing in fragments, resuming |
+| **3a** | FF-A, as a partition | The same client works with Verusty as a partition under a manager at S-EL2: Hafnium, and Verusium when it is ready. Comes after 3b, at a time still to be chosen. No later stage waits for it |
 | **4** | Core | Several cores and TAs at once, dynamic memory, isolation proven, tests that remap memory across cores |
 | **5** | Loading | The verifier works. Test TAs, recompiled, load through `tee-supplicant`. Goal: 1005, 1007-1010, 1012, 1016-1018, 1021, 1026, 1032, 1034, 1040, 1043, 5006 and the 17 arithmetic cases |
 | **6** | Keys | The service with the first set of algorithms, then the others. Goal: 1004, 1006, 1011, 1013, and the 4000 series as far as the algorithms allow |
 | **7** | Storage | In the same service. Goal: 8002 and 22 of the 23 cases of the 6000 series. 6024 needs RPMB |
 | **8** | Wider | Sockets, PKCS#11, the mbedTLS cases, Base FVP, RF-A in place of TF-A's BL31 |
+| **S** | Security proof, beside the others. No stage waits for it | A small model with owners, saved registers, memory contents and what each party sees proves integrity, then confidentiality. Once the kernel works, its code is proven to follow the model |
 
 The case lists are goals from reading the tests [S], to be confirmed at each stage.
 
@@ -235,9 +261,21 @@ algorithms, 4,200 for storage without RPMB, and 4,000 for the ELF loader [M]. On
 basis for any number. We estimate the rest after stage 2, from what stages P to 2 really took.
 
 **SMC first,** since the tested QEMU stack uses it and only BL32 changes. **FF-A next,** so that the core's memory interface has two users early.
-Without a hypervisor in the secure world, Verusty must then be the partition manager (SPMC) itself: discovery, message buffers, sharing with descriptors in
+Without a hypervisor in the secure world (3b), Verusty must then be the partition manager (SPMC) itself: discovery, message buffers, sharing with descriptors in
 fragments, direct messages. OP-TEE's file for it has 3,200 lines, against 700 for SMC. We leave out secure partitions, guests, notifications and lending at first.
 RF-A has no dispatcher for OP-TEE, only FF-A [S].
+
+**Both ways of FF-A, 3b first.** Verusium is our planned partition manager for S-EL2, a separate project that is to take the place of Hafnium. 3b needs no other new project, and also serves chips without S-EL2. So that 3a can be added without a second design, 3b keeps to these rules:
+
+1. **Two parts with one interface between them.** The *endpoint* handles the messages of the driver and calls the core. The *manager* does discovery, message buffers, and the
+   record of who shares what. In 3a the manager is another program, and only the endpoint stays.
+2. **Shared memory comes to the endpoint as a handle and a list of pages,** with access rights and a mark, normal or secure. It does not ask where the list comes
+   from: from our manager, or from the answer to a retrieve request. Under a manager at S-EL2 the addresses are not physical ones, so no theorem of the endpoint
+   says "physical". Pages stay reachable with the same rights and mark until the endpoint gives them back. Before that it unmaps them and finishes its TLB
+   invalidation, and afterwards it does not touch them. Their content may change at any time, and two handles may overlap.
+3. **What we assume about the manager is one named specification,** not spread over the theorems. In 3b we prove it for our manager. In 3a it is trusted, until
+   Verusium proves the same statement.
+4. **What the platform decides stays outside the core and the endpoint:** load address, secure ranges, how we start and return, the number of the core, and the interrupt controller.
 
 ## Tests
 
