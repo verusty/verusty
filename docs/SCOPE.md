@@ -168,6 +168,22 @@ There are two ways to use normal memory:
 
 FF-A maps to the first, and also gives memory back in a separate step.
 
+### Existing crates
+
+Outside the verified core we use the crates that RF-A uses, instead of writing our own: first those of
+[ArmFirmwareCrates](https://github.com/ArmFirmwareCrates), then the related ones from Google. We write our own only where a crate does not fit, and say why.
+
+| Need | Crate |
+|---|---|
+| Console | `arm-pl011-uart` |
+| System registers | `arm-sysregs` |
+| Test program: start-up, SMC, PSCI | `aarch64-rt`, `smccc`, `arm-psci` |
+| Interrupts, timer (stage 2) | `arm-gic`, `arm-generic-timer` |
+| FF-A (stage 3) | `arm-ffa` |
+
+A crate that runs in the secure world is trusted code: its version is pinned, and `TRUSTED.md` names it. The core itself depends only on `vstd`. Page tables, and the checks
+of what Linux sends, stay in verified code. If `arm-ffa` decodes messages, a proof must hold for whatever it returns, and it must be shown not to panic.
+
 ## To prove
 
 1. **Threads:** the rules above, for any order of events on any number of cores.
