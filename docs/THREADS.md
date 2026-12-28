@@ -124,7 +124,7 @@ other's: a thread that is inside a TA should not wait for another one, but give 
 **Not modelled:**
 
 - Who waits. The table does not know it, so it cannot serve them in order, and a thread can be overtaken again and again.
-- Instances that stay without a session (keep-alive), cancelling, time limits, and FF-A's own rules for giving memory back.
+- Instances that stay without a session (keep-alive), cancelling, time limits, and FF-A's own rules for giving memory back. Those are in the endpoint and the manager, see [FFA.md](FFA.md).
 - What is in objects and registers. For the TA of stage 2 see [TA.md](TA.md), storage belongs to stage 4.
 
 ## Several cores

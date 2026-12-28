@@ -31,6 +31,12 @@ const FIRST: u64 = 0x5eed_0f7e_57ab_1e00;
 /// Zero in a new TA. We leave something there, which the next one must not find.
 static mut CLEAR: [u64; 1024] = [0; 1024];
 
+/// A page of data in which no word is zero, so that one which the kernel does not copy shows, also the last one. We write to
+/// it, since what is only read stays in the image, and no copy is made.
+#[repr(align(4096))]
+struct Whole([u64; 512]);
+static mut WHOLE: Whole = Whole([FIRST; 512]);
+
 struct Test {
     /// `FIRST` until the first session. So this memory has a content from the start, not only zeros.
     first: u64,
@@ -62,6 +68,10 @@ impl Ta for Test {
         // All of our memory is as the program has it, also after a crash.
         assert!(self.first == FIRST && self.last == 0 && self.sessions[0].0 == 0);
         self.first = 0;
+        // SAFETY: nobody else uses it.
+        let whole = unsafe { &mut (*core::hint::black_box(&raw mut WHOLE)).0 };
+        assert!(whole.iter().all(|word| *word == FIRST));
+        core::hint::black_box(whole).fill(0);
         // SAFETY: nobody else uses it.
         let clear = unsafe { (&raw mut CLEAR).as_mut_unchecked() };
         assert!(

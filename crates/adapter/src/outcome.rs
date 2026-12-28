@@ -74,6 +74,8 @@ impl Past {
 /// What the adapter knows between two steps.
 pub ghost struct Known {
     pub started: bool,
+    /// Linux comes by FF-A: memory gets its name from the manager, and no message registers any. Fixed at the start.
+    pub ffa: bool,
     pub ram: Ram,
     pub all: Seq<Option<Registered>>,
     pub pieces: Pieces,
@@ -269,9 +271,14 @@ pub open spec fn code(w0: u32) -> Seq<u32> {
     seq![w0, 0, 0, 0]
 }
 
+/// By FF-A no message names memory by a list of pages, or ends a registration.
+pub open spec fn allowed(ffa: bool, q: Request) -> Request {
+    if ffa && (q is Register || q is Unregister) { Request::Answer { ret: TEE_ERROR_BAD_PARAMETERS } } else { q }
+}
+
 /// What the message is that was read first.
 pub open spec fn request_of(k: Known, x: [u64; 8], m: Seq<Moved>) -> Request {
-    request(m[0].words(), message_place(k, x)->Some_0.room as int, low(x[0]) != CALL_WITH_ARG)
+    allowed(k.ffa, request(m[0].words(), message_place(k, x)->Some_0.room as int, low(x[0]) != CALL_WITH_ARG))
 }
 
 /// The first thing that is moved is one copy of the message.

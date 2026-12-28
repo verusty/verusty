@@ -1,0 +1,18 @@
+/dts-v1/;
+
+/* What TF-A's dispatcher wants to know about Verusty as the partition manager. */
+/ {
+	compatible = "arm,ffa-core-manifest-1.0";
+	#address-cells = <2>;
+	#size-cells = <1>;
+
+	attribute {
+		spmc_id = <0x8000>;
+		maj_ver = <1>;
+		min_ver = <1>;
+		exec_state = <0>;
+		load_address = <0x0 0x0e100000>;
+		entrypoint = <0x0 0x0e100000>;
+		binary_size = <0x00f00000>;
+	};
+};

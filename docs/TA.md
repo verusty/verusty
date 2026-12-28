@@ -214,6 +214,9 @@ Other commands and other types than these give `BAD_PARAMETERS`. A size too smal
 | Linux's registers not restored | `nwtest`, and the client: Linux itself fails |
 | `ZCR_EL1` not set | The client with Linux at EL2 (4 of 4 runs, some 800 errors each). With Linux at EL1 `nwtest` and the client passed: there we save as much as Linux itself can see |
 | Page not cleared, in the glue or in `crates/space` | `nwtest` and the client: the TA checks its new memory. In `crates/space` also the proof |
+| The last word of a page of data not copied from the image | `nwtest`: the TA has a page in which no word is zero |
+| `CNTKCTL_EL1` with another value on the second core | The kernel's check of that core, and without it `nwtest`, which tries the system instructions there too |
+| Linux's registers not restored on the second core only | `nwtest` |
 | Wake-up left out | The proof, `nwtest`, and the client, which waits for ever |
 | Lock held at S-EL0 | `nwtest`: while the TA runs the second core gets through 1 to 5 rounds of calls, instead of many hundred. The client does not notice |
 | One place for the vector registers of Linux on all cores | `nwtest`: the kernel stops the second core that comes. Without that check nothing did, as two cores hardly ever meet there |

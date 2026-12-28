@@ -1,7 +1,8 @@
 /* A client of libteec for the test TA of Verusty, or with `optee` for two TAs that come with OP-TEE.
  *
- *   verusty-client verusty|optee [CASE...]    all cases, or only these
+ *   verusty-client verusty|verusty-ffa|optee [CASE...]    all cases, or only these. With -ffa Linux's driver uses FF-A
  *   verusty-client measure                    what a round trip to the service costs
+ *   verusty-client kexec                      starts /boot/Image with /boot/initrd in place of the running kernel
  *
  * run-qemu.py --client builds it, puts it into the guest, and knows the names of the cases. docs/TESTING.md says
  * what they are about. The commands of the test TA are in docs/TA.md. */
@@ -9,6 +10,7 @@
 #include "teec.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -19,6 +21,8 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/reboot.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,6 +43,8 @@ enum { HELLO_INCREMENT = 0, CRYPT_SHA256 = 2, TESTS_COPY_FROM_SECURE = 5 };
 
 /* The control: these cases run against OP-TEE. */
 static bool optee;
+/* Linux reaches Verusty by FF-A. */
+static bool ffa;
 static int cores;
 static TEEC_Context context;
 /* The case that is running has failed. */
@@ -634,11 +640,51 @@ static void killed_client(void)
 
 /* ---- What only the test TA can show */
 
-/* A process registers buffers until the TEE has no more places for them, and dies with sessions open. Linux registers
- * memory for its own messages too. If it could not, it would lose the sessions that it has to close. */
-static void no_more_buffers(void)
+/* The number of the physical page, or 0 if Linux does not say. */
+static uint64_t frame_of(int pagemap, const char *page)
 {
-	enum { MOST = 1000, MOST_PLACES = 256 };
+	uint64_t entry;
+	if (pread(pagemap, &entry, sizeof(entry), (uintptr_t)page / PAGE * sizeof(entry)) != sizeof(entry) || !(entry >> 63))
+		return 0;
+	return entry & ((1ull << 55) - 1);
+}
+
+/* Memory for buffers of two pages that are not neighbours, or the second one comes first: by FF-A neighbours would be one
+ * range, which needs no place in the table. What Linux hands out can be either. */
+static char *torn_memory(size_t buffers)
+{
+	int file = memfd_create("torn", 0), pagemap = open("/proc/self/pagemap", O_RDONLY);
+	size_t all = 2 * buffers * PAGE;
+	if (file < 0 || pagemap < 0 || ftruncate(file, all))
+		return NULL;
+	char *memory = mmap(NULL, all, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+	if (memory == MAP_FAILED)
+		return NULL;
+	for (size_t at = 0; at < all; at += PAGE)
+		memory[at] = 1;
+	for (size_t at = 0; at < all; at += 2 * PAGE) {
+		uint64_t first = frame_of(pagemap, memory + at), second = frame_of(pagemap, memory + at + PAGE);
+		if (!first || !second)
+			return NULL;
+		if (second != first + 1)
+			continue;
+		for (int i = 0; i < 2; i++) {
+			char *page = memory + at + i * PAGE;
+			if (mmap(page, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, at + (1 - i) * PAGE) != page)
+				return NULL;
+			page[0] = 1;
+		}
+	}
+	close(pagemap);
+	close(file);
+	return memory;
+}
+
+/* A process registers buffers of one or two pages until the TEE has no more places for them, and dies with sessions open.
+ * Linux registers memory for its own messages too. If it could not, it would lose the sessions that it has to close. */
+static int many_buffers(size_t pages)
+{
+	enum { MOST = 1000 };
 	int ready[2], status, count = 0;
 	if (pipe(ready))
 		exit(1);
@@ -646,11 +692,23 @@ static void no_more_buffers(void)
 	if (!child) {
 		static TEEC_SharedMemory m[MOST];
 		TEEC_Session s[4];
+		size_t size = pages * PAGE;
+		/* Pages of a buffer of one cannot be apart. */
+		char *memory = pages == 1 ? aligned_alloc(PAGE, MOST * PAGE) : torn_memory(MOST);
+		if (!memory)
+			_exit(1);
+		for (size_t n = 0; n < MOST; n++)
+			memory[n * size] = 1;
 		start_client();
 		while (count < MOST) {
-			m[count] = (TEEC_SharedMemory){ .size = 2 * PAGE, .flags = TEEC_MEM_INPUT };
-			if (TEEC_AllocateSharedMemory(&context, &m[count]))
+			m[count] = (TEEC_SharedMemory){ .buffer = memory + count * size, .size = size, .flags = TEEC_MEM_INPUT };
+			if (TEEC_RegisterSharedMemory(&context, &m[count]))
 				break;
+			/* If the TEE refuses, libteec tries once more, with a buffer of its own. Its pages can be neighbours by chance. */
+			if (SHADOW_BUFFER(&m[count])) {
+				TEEC_ReleaseSharedMemory(&m[count]);
+				break;
+			}
 			count++;
 		}
 		for (int i = 0; i < 4; i++)
@@ -662,17 +720,30 @@ static void no_more_buffers(void)
 			pause();
 	}
 	close(ready[1]);
-	bool filled = CHECK(read(ready[0], &count, sizeof(count)) == sizeof(count), "the client could not fill the table");
-	close(ready[0]);
-	if (filled) {
-		CHECK(count >= 100 && count < MOST_PLACES, "%d buffers, so the table is not full", count);
+	if (CHECK(read(ready[0], &count, sizeof(count)) == sizeof(count), "the client could not fill the table"))
 		clients(12);
-	}
+	else
+		count = 0;
+	close(ready[0]);
 	kill(child, SIGKILL);
 	CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status), "the client ended with %#x", status);
 	/* Needs all sessions. */
 	many_sessions();
-	note("%d buffers filled the table", count);
+	note("%d buffers of %zu pages", count, pages);
+	return count;
+}
+
+static void no_more_buffers(void)
+{
+	int count = many_buffers(2);
+	CHECK(count >= 100 && count < 256, "%d buffers, so the table is not full", count);
+}
+
+/* By SMC these would fill the table, and nobody could send a message. By FF-A they need no place in it. */
+static void many_small_buffers(void)
+{
+	int count = many_buffers(1);
+	CHECK(count == 1000, "only %d buffers", count);
 }
 
 /* All kinds of parameters, and what of them reaches the TA. */
@@ -1051,9 +1122,11 @@ static const struct {
 	void (*run)(void);
 	/* Only for the test TA. */
 	bool ours;
+	bool only_ffa;
 } cases[] = {
 	/* First, while Linux has hardly any memory for messages yet. */
 	{ "no_more_buffers", no_more_buffers, true },
+	{ "many_small_buffers", many_small_buffers, true, true },
 	{ "open_close", open_close },
 	{ "unknown_ta", unknown_ta },
 	{ "values", values },
@@ -1084,13 +1157,13 @@ static const struct {
 static int run_cases(char **names)
 {
 	int ok = 0, bad = 0;
-	printf("client: begin %s\n", optee ? "optee" : "verusty");
+	printf("client: begin %s\n", optee ? "optee" : ffa ? "verusty-ffa" : "verusty");
 	start_watchers();
 	if (register_work_memory())
 		find_units();
 	/* What went wrong until now counts for the first case. */
 	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
-		if (optee && cases[i].ours)
+		if ((optee && cases[i].ours) || (!ffa && cases[i].only_ffa))
 			continue;
 		bool wanted = !*names || !strcmp(cases[i].name, "vector_registers");
 		for (char **name = names; *name; name++)
@@ -1142,12 +1215,37 @@ static int measure(void)
 	return failed;
 }
 
+/* run-qemu.py --kexec has put both files there. The new kernel gets the command line of this one. All clients have to be
+ * gone: what they leave open in the secure world stays open. */
+static int kexec(void)
+{
+	char line[4096];
+	int kernel = open("/boot/Image", O_RDONLY), files = open("/boot/initrd", O_RDONLY), old = open("/proc/cmdline", O_RDONLY);
+	ssize_t size = old < 0 ? -1 : read(old, line, sizeof line);
+	if (kernel < 0 || files < 0 || size < 1) {
+		perror("kexec: files");
+		return 1;
+	}
+	/* In place of the end of the line. */
+	line[size - 1] = 0;
+	if (syscall(SYS_kexec_file_load, kernel, files, size, line, 0)) {
+		perror("kexec: load");
+		return 1;
+	}
+	reboot(RB_KEXEC);
+	perror("kexec: start");
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	const char *what = argc > 1 ? argv[1] : "";
+	if (!strcmp(what, "kexec"))
+		return kexec();
 	optee = !strcmp(what, "optee");
-	if (!optee && strcmp(what, "verusty") && strcmp(what, "measure")) {
-		fprintf(stderr, "usage: verusty-client verusty|optee|measure [CASE...]\n");
+	ffa = !strcmp(what, "verusty-ffa");
+	if (!optee && !ffa && strcmp(what, "verusty") && strcmp(what, "measure")) {
+		fprintf(stderr, "usage: verusty-client verusty|verusty-ffa|optee|measure|kexec [CASE...]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

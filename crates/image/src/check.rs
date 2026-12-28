@@ -8,8 +8,12 @@
 use core::arch::asm;
 use core::ops::Range;
 
-use arm_sysregs::el1::accessors::{read_par_el1, read_sctlr_el1, read_ttbr0_el1};
-use arm_sysregs::el1::registers::{ParEl1, SctlrEl1};
+use arm_sysregs::el0::accessors::read_tpidrro_el0;
+use arm_sysregs::el1::accessors::{
+    read_cntkctl_el1, read_cpacr_el1, read_mdscr_el1, read_par_el1, read_sctlr_el1, read_ttbr0_el1,
+    read_vbar_el1,
+};
+use arm_sysregs::el1::registers::{CntkctlEl1, MdscrEl1, ParEl1, SctlrEl1};
 use verusty_adapter::window::WINDOW;
 
 use crate::{console, CORES, STACK_SIZE, STACK_STRIDE};
@@ -185,12 +189,31 @@ fn compare(at: usize, e: u64) {
     }
 }
 
-/// For each core: MMU, caches and the ban on writable code are on, and that on memory of S-EL0.
+/// For each core: MMU, caches and the ban on writable code are on, and that on memory of S-EL0. The registers that say what
+/// S-EL0 may use have the values of `init_el1` in entry.S, and its exceptions come to us. A TA runs on whatever core calls,
+/// so one core with another value is enough for a TA to reach more than on the first one.
 pub fn this_core() {
     crate::arch::kernel_is_alone();
     let on = read_sctlr_el1();
     for bit in [SctlrEl1::M, SctlrEl1::C, SctlrEl1::I, SctlrEl1::WXN] {
         assert!(on.contains(bit), "SCTLR_EL1 is {on:?}");
+    }
+    extern "C" {
+        static exception_vectors: u8;
+    }
+    let vectors = &raw const exception_vectors as u64;
+    for (name, is, wanted) in [
+        ("VBAR_EL1", read_vbar_el1().bits(), vectors),
+        ("CPACR_EL1", read_cpacr_el1().bits(), 0),
+        (
+            "CNTKCTL_EL1",
+            read_cntkctl_el1().bits(),
+            CntkctlEl1::EL0PCTEN.bits(),
+        ),
+        ("MDSCR_EL1", read_mdscr_el1().bits(), MdscrEl1::TDCC.bits()),
+        ("TPIDRRO_EL0", read_tpidrro_el0().bits(), 0),
+    ] {
+        assert!(is == wanted, "{name} is {is:#x}, not {wanted:#x}");
     }
 }
 

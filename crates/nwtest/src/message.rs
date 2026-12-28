@@ -10,8 +10,11 @@
 //! OP-TEE asks for services of the normal world during a call. `finish` answers them, so that the same
 //! tests run there. Verusty asks for nothing here, since only one call runs and nothing interrupts it. The calls in
 //! session.rs are different.
+//!
+//! By FF-A the same messages go the other way, see `ffa.rs`. The answers here are always those by SMC.
 use crate::console::println;
-use crate::framework::{TestError, TestResult};
+use crate::ffa;
+use crate::framework::{check, TestError, TestResult};
 use crate::smc::{self, call, leaks, Answer};
 use crate::tests::*;
 use core::fmt::{self, Display, Formatter};
@@ -40,6 +43,7 @@ const RPC: u64 = 0x5030_0000;
 /// Copies of the pages at WAITING, to see what a step has changed there.
 pub const COPIES: u64 = 0x5040_0000;
 pub const SHARED: u64 = 0x5050_0000;
+// 0x5060_0000 is for the second core, and 0x5070_0000 for FF-A.
 /// 64 MB that are registered but never touched.
 pub const BIG: u64 = 0x5800_0000;
 
@@ -181,7 +185,8 @@ impl Message {
             pair(0x9ad, UNTOUCHED),
             pair(UNTOUCHED_ORIGIN, self.num_params),
         ];
-        let words = head.iter().chain(self.params.as_flattened());
+        let params = self.params.map(ffa::param);
+        let words = head.iter().chain(params.as_flattened());
         // Later parameters are left as they are, so a pattern stays there.
         let used = 4 + 4 * (self.num_params as usize).min(6);
         for (n, word) in words.enumerate().take(used) {
@@ -243,6 +248,13 @@ impl Display for Got {
 
 /// Starts a call. `at` is the address of the message, or for registered memory not used.
 pub fn begin(way: Way, at: u64) -> Answer {
+    if FFA {
+        // There is one way only, and it has room for a second message.
+        return match way {
+            Way::Arg | Way::RpcArg => ffa::begin_at(at),
+            Way::Registered(cookie, offset) => ffa::begin_in(cookie, offset),
+        };
+    }
     // Junk in the upper halves must not matter.
     const JUNK: u64 = 0xdead_beef << 32;
     let (fid, value, offset) = match way {
@@ -256,6 +268,17 @@ pub fn begin(way: Way, at: u64) -> Answer {
         fid,
         &[JUNK | value >> 32, JUNK | (value & 0xffff_ffff), offset],
     );
+    compiler_fence(SeqCst);
+    a
+}
+
+/// Goes on with a call. `x` has x1 and so on by SMC: the ticket is the third, all others mean nothing.
+pub fn resume(x: &[u64]) -> Answer {
+    if FFA {
+        return ffa::resume(x[2], [x[0], x[1], *x.get(3).unwrap_or(&0)]);
+    }
+    compiler_fence(SeqCst);
+    let a = call(RETURN_FROM_RPC, x);
     compiler_fence(SeqCst);
     a
 }
@@ -324,10 +347,7 @@ pub fn serve(a: &Answer, rpc_message: Option<u64>) -> Answer {
         5 => serve_message(rpc_message.unwrap_or(value)),
         other => println!("nwtest: note unknown request {other:#x}"),
     }
-    compiler_fence(SeqCst);
-    let a = call(RETURN_FROM_RPC, &reply);
-    compiler_fence(SeqCst);
-    a
+    resume(&reply)
 }
 
 /// There are no files here and no TAs, but memory and mutexes have to work.
@@ -351,6 +371,14 @@ fn serve_message(at: u64) {
         6 => {
             let size = read(first + 16);
             match take_buffer(size) {
+                Some(found) if FFA => {
+                    // Once shared, a buffer stays so.
+                    let given = ffa::handle_of_pages(found, BUFFER_SIZE / PAGE);
+                    for (n, word) in [ATTR_RMEM_OUT, 0, size, given].into_iter().enumerate() {
+                        write(first + 8 * n as u64, word);
+                    }
+                    SUCCESS
+                }
                 Some(found) => {
                     let list = found + BUFFER_SIZE;
                     put_list(list, (0..BUFFER_SIZE / PAGE).map(|n| found + PAGE * n));
@@ -364,7 +392,7 @@ fn serve_message(at: u64) {
             }
         }
         7 => {
-            give_buffer(read(first + 16));
+            give_buffer(ffa::name(read(first + 16)));
             SUCCESS
         }
         _ => NOT_SUPPORTED,
@@ -406,7 +434,7 @@ pub fn send(way: Way, at: u64) -> Got {
     let num_params = (before[(head + 3).min(WORDS - 1)] >> 32).min(127);
     let second = message_size(num_params);
     let a = begin(way, at);
-    let (a, asked) = finish(a, (way != Way::Arg).then_some(at + second));
+    let (a, asked) = finish(a, (FFA || way != Way::Arg).then_some(at + second));
     let after = copy_of_pages(start);
 
     let refused = a.w(0) != OK;
@@ -563,10 +591,14 @@ pub fn good_open(way: Way) -> TestResult {
 /// Opens a session, and registers a page, uses it for a message and gives it back.
 pub fn good_calls() -> TestResult {
     good_open(Way::Arg)?;
-    put_list(GOOD_LIST, pages(GOOD_DATA, 1));
-    let register = Message::register(GOOD_LIST, PAGE, GOOD_COOKIE);
-    let got = put_and_send(Way::RpcArg, GOOD, &register);
-    judge(&"good registration", got, Done(SUCCESS), Same)?;
+    if FFA {
+        ffa::register(GOOD_COOKIE, 0, PAGE, pages(GOOD_DATA, 1))?;
+    } else {
+        put_list(GOOD_LIST, pages(GOOD_DATA, 1));
+        let register = Message::register(GOOD_LIST, PAGE, GOOD_COOKIE);
+        let got = put_and_send(Way::RpcArg, GOOD, &register);
+        judge(&"good registration", got, Done(SUCCESS), Same)?;
+    }
     // There is no such session, but the answer shows that the message was read there.
     let way = Way::Registered(GOOD_COOKIE, 64);
     let got = put_and_send(way, GOOD_DATA + 64, &Message::new(CMD_CLOSE, &[]));
@@ -575,6 +607,11 @@ pub fn good_calls() -> TestResult {
 }
 
 pub fn unregister(cookie: u64) -> TestResult {
+    if FFA {
+        let w = ffa::take_back(cookie);
+        check!(w == ffa::done(), "take memory back: {w:x?}");
+        return Ok(());
+    }
     let got = put_and_send(Way::Arg, GOOD, &Message::unregister(cookie));
     judge(&"good unregistration", got, Done(SUCCESS), Same)
 }

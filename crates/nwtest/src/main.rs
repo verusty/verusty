@@ -5,6 +5,8 @@
 
 mod arch;
 mod console;
+mod ffa;
+mod ffa_tests;
 mod framework;
 mod hostile;
 mod message;
@@ -18,9 +20,9 @@ use arm_sysregs::el1::accessors::{read_esr_el1, read_far_el1};
 use console::println;
 use smccc::{psci, Smc};
 
-// 64 KB of stack. The entry code of the crate also clears .bss and lets EL1 use the floating-point
+// 128 KB of stack: a debug build keeps several copies of two pages there, and 64 KB were too few. The entry code of the crate also clears .bss and lets EL1 use the floating-point
 // registers, which `arch::smc` needs. TF-A has masked all interrupts, and they stay so.
-entry!(main, 16);
+entry!(main, 32);
 fn main(_: u64, _: u64, _: u64, _: u64) -> ! {
     arch::enable_vectors();
     framework::run_all();

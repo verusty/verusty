@@ -1,5 +1,5 @@
-//! The device tree that TF-A passes on to the normal world. We read there what normal memory is, and add the
-//! node by which Linux finds us. It comes from before the normal world runs, so a wrong one is a reason to stop.
+//! The device tree that TF-A passes on to the normal world. We read there what normal memory is, and add what
+//! Linux has to know of us. It comes from before the normal world runs, so a wrong one is a reason to stop.
 
 use core::ops::Range;
 
@@ -33,16 +33,19 @@ pub fn normal_memory(bytes: &[u8], mut found: impl FnMut(Range<u64>)) {
     }
 }
 
-/// Adds /firmware/optee, and reserves `ours`. What is there already stays: some boards have both from the start.
-pub fn announce(bytes: &mut [u8], ours: Range<u64>) -> Result<(), FdtMutError> {
+/// Reserves `ours`. Only for the way by `smc` it also adds /firmware/optee: by FF-A Linux finds us without it, and would only log a
+/// failed probe. What is there already stays: some boards have both from the start.
+pub fn announce(bytes: &mut [u8], ours: Range<u64>, smc: bool) -> Result<(), FdtMutError> {
     let mut tree = FdtMut::new(bytes).expect("a valid device tree");
     let mut root = tree.root_mut();
 
-    let mut firmware = root.find_or_add_child("firmware")?;
-    if firmware.child("optee").is_none() {
-        let mut optee = firmware.add_child("optee")?;
-        optee.add_property("compatible", "linaro,optee-tz")?;
-        optee.add_property("method", "smc")?;
+    if smc {
+        let mut firmware = root.find_or_add_child("firmware")?;
+        if firmware.child("optee").is_none() {
+            let mut optee = firmware.add_child("optee")?;
+            optee.add_property("compatible", "linaro,optee-tz")?;
+            optee.add_property("method", "smc")?;
+        }
     }
 
     if root.child("reserved-memory").is_none() {

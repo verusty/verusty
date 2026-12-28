@@ -1,8 +1,11 @@
 # Boot
 
 How TF-A starts Verusty, and how the two pass control to each other. Verusty switches on the MMU and the caches, adds itself to the device tree, and hands over
-its entry points. It gives each SMC to the verified adapter, see [ADAPTER.md](ADAPTER.md), and runs programs at S-EL0 for it, see [TA.md](TA.md). The code is in `crates/image`, that of the
+its entry points. It gives each call to the verified code, and runs programs at S-EL0 for it, see [TA.md](TA.md). The code is in `crates/image`, that of the
 programs in `crates/user`.
+
+**One image serves two dispatchers of TF-A.** `opteed` passes on OP-TEE's own SMCs, see [ADAPTER.md](ADAPTER.md). `spmd` passes on FF-A, see [FFA.md](FFA.md). At boot the image asks which one is there.
+Start, memory and S-EL0 are the same for both. What differs is under *Handoff*.
 
 ## Memory
 
@@ -29,6 +32,11 @@ turns each ELF file into whole pages and the numbers for `Program` in `crates/sp
 **Image files.** TF-A loads two files, which `scripts/mkimage.py` makes from the ELF file: `bl32.bin`, a header of 28 bytes with load address and size, and
 `bl32_extra1.bin`, the image. `bl32_extra2.bin` is for a paged OP-TEE and stays empty. TF-A itself is not rebuilt.
 
+**The manifest,** only for `spmd`: a small device tree that tells it our number (`0x8000`), our version of FF-A (1.1), and where we lie. TF-A loads it as `tos_fw_config.dtb` from the same folder, and does not boot without it.
+The source is `crates/image/manifest.dts`. `dtc` of the Device Tree Compiler (tried with 1.7.2) makes the file:
+
+    dtc -I dts -O dtb -o tos_fw_config.dtb crates/image/manifest.dts
+
 ## Address space
 
 Every core uses the same tables. **The lower half** (TTBR0, 39 bits) maps each address to itself, in pages of 4 KB. `memory.rs` makes it once, with `aarch64-paging`:
@@ -48,7 +56,7 @@ processor whether S-EL0 could read or write any of these pages.
 **The upper half** (TTBR1) belongs to the adapter: one page, through which alone we reach normal memory after the start.
 
 **Checked at each boot,** by `check.rs`, in every build. It walks all tables of the lower half from TTBR0 and compares each entry with numbers written out there: address, rights, cached or device, secure or not. For each page
-it also asks the hardware, with `AT S1E1R` and `AT S1E1W`. It does so while the device tree is mapped, and again at the end. Then come the switches in `SCTLR_EL1`, on every core, and how much of the first stack was
+it also asks the hardware, with `AT S1E1R` and `AT S1E1W`. It does so while the device tree is mapped, and again at the end. Then come, on every core when it starts or resumes, the switches in `SCTLR_EL1`, and the registers of `init_el1` that say what S-EL0 may use: `VBAR_EL1`, `CPACR_EL1`, `CNTKCTL_EL1`, `MDSCR_EL1` and `TPIDRRO_EL0`. Last, how much of the first stack was
 used: 58 KB in a debug build, 26 KB in release. The start needs the most, since the table of the core is built on the stack and then copied. More than 72 KB is a failure, since a panic needs room as well. If all is right, one line begins with `verusty: checked:`, and the scripts want to see it.
 
 An overflow of a stack faults in the guard page, and is reported from the top of the same stack. A single frame of more than 4 KB could jump over the page; rustc touches each
@@ -85,7 +93,7 @@ are not guaranteed to work, so code that runs then takes no lock.
 TF-A passes its address in x2. It was made before the normal world runs, so we trust it, and stop if it is missing or broken. `devicetree.rs` uses `dtoolkit` to
 
 - read the ranges of normal memory: nodes with `device_type = "memory"` that are enabled. On QEMU the node of the secure memory has this type too, but is disabled
-- add `/firmware/optee`, by which Linux's driver finds us, with `compatible = "linaro,optee-tz"` and `method = "smc"`
+- add `/firmware/optee`, by which Linux's driver finds us, with `compatible = "linaro,optee-tz"` and `method = "smc"`. Not with FF-A: there Linux finds us by asking, and would only log a failed probe
 - add `/reserved-memory/verusty@e100000` with our 15 MB and `no-map`
 
 Nodes that exist already stay as they are. The tree needs 1 MB of room in normal memory. TF-A keeps it free on this platform.
@@ -93,10 +101,14 @@ Nodes that exist already stay as they are. The tree needs 1 MB of room in normal
 ## Handoff
 
 1. BL31 enters at `0x0e100000`: S-EL1 with SP_EL1, all exceptions masked, MMU off. It passes the address of the device tree in x2.
-2. We set up EL1, memory and the console, print the version, and edit the device tree, as above.
-3. We return with `smc`, x0 = `0xbe000000` (entry done), x1 = address of the vector table. BL31 goes on to U-Boot.
+2. We set up EL1, memory and the console, and print the version.
+3. We ask for `FFA_VERSION`, 1.1. The answer -1 means `opteed`, a version from 1.1 on, but below 2, means `spmd`. Anything else stops the boot.
+4. We edit the device tree, as above, and start the kernel. It learns there which dispatcher it has, for good.
+5. We leave with an `smc` that says that the start is over. BL31 goes on to U-Boot.
 
-From then on BL31 enters through the table. It **jumps to** an entry, so each is one branch instruction. The order is fixed.
+### opteed
+
+The `smc` of step 5 has x0 = `0xbe000000` (entry done) and x1 = address of the vector table. From then on BL31 enters through the table. It **jumps to** an entry, so each is one branch instruction. The order is fixed.
 
 | Entry | When | Return code in x0 | x1 |
 |---|---|---|---|
@@ -110,12 +122,31 @@ From then on BL31 enters through the table. It **jumps to** an entry, so each is
 
 BL31 panics if a power function returns anything but 0 in x1.
 
+### spmd
+
+There is no table. **TF-A comes back behind our own `smc`,** and x0 to x7 are the next message. So each core has a loop, `ffa_loop` in `entry.S`:
+
+```
+smc -> set the stack, x0 to x7 into an array; ffa_call(); the array into x0 to x7, 0 into x8 to x17; smc ...
+```
+
+- **Before step 5** we check with `FFA_ID_GET` that TF-A calls us `0x8000`, and give it `ffa_secondary` as the entry of the other cores, with `FFA_SECONDARY_EP_REGISTER`. **If TF-A refuses, the boot stops.** The other cores would
+  then start at the first byte of the image and clear the memory of the kernel. TF-A refuses if the entry, in the first page of the image, lies outside of `binary_size` in the manifest. It uses this size for nothing else.
+- **The `smc` of step 5** is `FFA_MSG_WAIT`, on the first core and at the end of the start of each other one. A core that comes back after it went off starts the same way.
+- **`ffa_call`** in `main.rs` does the first step of the kernel, and then S-EL0 and further steps, as by SMC. Two messages concern the image as well: before `FFA_INTERRUPT` is answered, the secure interrupt
+  is taken from the GIC, or it would come back for ever. When TF-A says that a core goes off, one line goes to the console.
+- **x8 to x17** hold what the compiler left there. TF-A hands them to Linux if both sides speak 1.2 and an answer has a 64-bit number. We never do, and clear them all the same.
+- Nothing is kept on the stack or in x18 to x30 from one `smc` to the next, though TF-A would keep them.
+- **We are not told** of a suspend, a power-off or a reset. So `verusty: system off` and `system reset` appear only by SMC. After a suspend with power-down nobody cleans TLB and instruction cache as `cpu_resume` does, see section 9 of [FFA.md](FFA.md).
+
+### Both
+
 **More than one core.** Each core gets its own stack, chosen by its MPIDR in the same way as in TF-A. A core that has no stack stops without touching memory.
 Every entry starts at the top of the stack again, since nothing is kept on it between entries.
 
 **Locks**, both from `spin`. Exceptions are masked whenever we run, so a core cannot be interrupted while it holds one.
 
-- `KERNEL` holds the adapter. Each step of a yielding call has it, `enter` for the SMC and `trap` each time S-EL0 stops, and other cores wait. **S-EL0 runs without it.** Fast calls need no state and take no lock.
+- `KERNEL` holds the `Spmc`, all state of the verified code. Each step of a call has it, `smc` or `call` for what comes from TF-A and `trap` each time S-EL0 stops, and other cores wait. **S-EL0 runs without it.** Fast calls by SMC need no state and take no lock.
   After a panic in a step it stays closed. What a program prints is copied in the step and written to the console after it, as the console is slow.
 - The console. A core that waits too long prints all the same, because the holder may have failed.
 
@@ -124,7 +155,8 @@ Every entry starts at the top of the stack again, since nothing is kept on it be
 | | Who keeps the normal world's values | What we do |
 |---|---|---|
 | x0-x3 after an SMC | Replaced by our x1-x4 | The four words of the adapter, upper halves clear. After any other entry 0 |
-| x4-x30, SP_EL0, PMCR_EL0 | BL31 saves and restores | Nothing |
+| x0-x7 with FF-A | Replaced by ours. Under 1.2 also x8-x17 | The eight words of the manager. x8 to x17 are 0 |
+| All others of x4-x30, SP_EL0, PMCR_EL0 | BL31 saves and restores | Nothing |
 | System registers of EL1 | BL31 saves and restores both worlds. After `fiq` it does **not** save ours, so that entry must leave them as they were | Set SCTLR, CPACR, VBAR, TPIDR, MAIR, TCR, MDSCR, CNTKCTL and both TTBR on each new core |
 | Floating point, SVE, FPCR, FPSR, ZCR_EL1, PMUSERENR_EL0 | **Nobody.** This build of TF-A leaves them as they are | The kernel never touches them: the target has no such instructions, and CPACR_EL1 = 0 makes any trap. Around S-EL0 we save and load them, see below |
 | SME | **Nobody** | Verusty does not start on a chip with SME |
@@ -132,10 +164,10 @@ Every entry starts at the top of the stack again, since nothing is kept on it be
 
 ## S-EL0
 
-`run_user` in `user.S` behaves like a function: it loads a frame, does `eret`, and returns when S-EL0 stops. So one stack for each core is enough. `yielding_smc` in `main.rs` has the loop:
+`run_user` in `user.S` behaves like a function: it loads a frame, does `eret`, and returns when S-EL0 stops. So one stack for each core is enough. `until_linux` in `main.rs` has the loop, for both ways:
 
 ```
-lock, enter(), unlock -> Return: load Linux's registers if they were saved, SMC back
+lock, smc() or call(), unlock -> Return: load Linux's registers if they were saved, SMC back
                       -> User: save Linux's registers the first time; run_user(); lock, trap(), unlock; print -> Return or User ...
 ```
 
@@ -171,6 +203,8 @@ and if the kernel had checked wrongly, it would stop with a report.
 
 ## Demands on TF-A
 
+- **For FF-A:** `SPD=spmd`, `SPMD_SPM_AT_SEL2=0`, our manifest, and the address of the device tree in x2, which on QEMU needs `SPMC_OPTEE=1`. Without the tree or with a wrong number in the manifest the boot stops with a message.
+  A manifest with `min_ver` 0 is **not** noticed: TF-A then answers Linux's question for the version itself, and Linux uses other layouts than ours.
 - **`ENABLE_SVE_FOR_SWD=1`, if the chip has SVE.** The default is 0. OP-TEE's build for QEMU sets it. Without it our first SVE instruction ends in EL3, and TF-A stops the machine. So at boot we first print a line that names the option, and then
   execute one. If nothing follows this line, that is the reason.
 - **`PACGA` at S-EL0 ends in EL3 too,** as TF-A lets only the normal world use pointer authentication by default, and EL1 cannot trap it. The same holds for all registers of the activity monitors (`AMU`), at EL1 as well:
@@ -190,6 +224,7 @@ A crash at S-EL0 is no failure of this kind: the line "crash at S-EL0" says wher
 Nothing in this crate is verified. We rely on:
 
 - TF-A: that it loads the whole image, enters as above, keeps the worlds' registers apart as in the table, and gives us one entry at a time on each core
+- with FF-A the manifest, and that TF-A keeps x18 to x30 and `sp` of ours to itself. The loop in `entry.S`, that it brings the eight registers of the kernel to the `smc` unchanged and clears x8 to x17
 - `entry.S`, `user.S`, the linker script, `mkimage.py`, `pack.py`, and all `unsafe` blocks
 - the crates below, `arm-pl011-uart` and `arm-sysregs`, and what they depend on. `Cargo.toml` pins their versions, `Cargo.lock` those of the rest
 - that `arm-pl011-uart` works when two cores use the device at once, which can happen after a failure. It asks for a single owner.
@@ -199,7 +234,8 @@ Nothing in this crate is verified. We rely on:
 - the glue: that `read` and `write` move each word once and only through the window, that `sync` does what is said above, and that `Memory` clears, fills, copies and flushes what it is told
 - that `run_user` loads and saves every register in the order of `Frame`, and that nothing but these and the registers of Linux named above is seen by S-EL0 or changed by it. TA and service themselves are not trusted
 - `dtoolkit`, and that the device tree is right about normal memory
-- `spin`, for one core at a time in the adapter
+- `smccc`, for the three calls to TF-A at the start with FF-A
+- `spin`, for one core at a time in the kernel
 - the hardware: that the normal world reaches neither our memory nor the secure UART
 - rustc and its `core` library, that they emit no floating-point or unaligned access for this target, and exclusive instructions only where the source has them
 
@@ -209,6 +245,7 @@ Nothing in this crate is verified. We rely on:
     cargo build --locked -p verusty --target aarch64-unknown-none-softfloat
     scripts/run-qemu.py target/aarch64-unknown-none-softfloat/debug/verusty
     scripts/run-qemu.py --optee        # the same stack with OP-TEE, as a control
+    scripts/run-qemu.py target/aarch64-unknown-none-softfloat/debug/verusty --ffa    # by FF-A: another TF-A, the same image
 
 The script succeeds when Verusty's version is on the secure console, and Linux has brought up all cores, says "optee: initialized driver" and names our reserved memory exactly once in each boot, and shows `login:`.
 A warning of Linux with a call trace is a failure. `--help` lists the options.
@@ -231,6 +268,8 @@ it never enters `cpu_off`, `system_off` or `system_reset`, and with one core not
 TF-A itself panics on purpose at the end of each power-off and reset, while it waits for the machine to stop, and part of its message may reach the secure console. The script accepts
 one such panic in each boot, after TF-A has announced the end on the normal console. Any other is a failure.
 
+**With `--ffa`** both checks run as well. The driver then sits on the bus of FF-A, and Verusty does not report "system off" and "system reset", as nobody tells it. `--ffa --small-manifest` boots with a manifest that gives the image 256 bytes, and wants Verusty to stop with the message about it.
+
 **The rights in the lower half** are checked at each boot, see above. Before that check existed, they were tried once by hand, for debug and release, in a copy with planted accesses. Each of these ended in the report of an exception:
 
 - a write to code, and to constants
@@ -243,7 +282,8 @@ one such panic in each boot, after TF-A has announced the end on the normal cons
 **Not covered by any script:**
 
 - `cpu_suspend` and `cpu_resume`; more than two cores
-- secure interrupts. We enable none, and nothing here can raise one. That a secure one is not taken for one of Linux was tried once by hand
+- secure interrupts. We enable none, and nothing here can raise one. That a secure one is not taken for one of Linux was tried once by hand. With FF-A a copy raised one while Linux ran: it came as `FFA_INTERRUPT`, was reported, and Linux went on
+- **x8 to x17 at the `smc` of the loop.** Seen once with a debugger that stopped at each `smc` while two cores ran the client, and went off and on: always 0, and before the clearing nearly always something else
 - a missing cache or barrier instruction. In particular, without `write_back` or the invalidation of the TLB before the MMU goes on, all runs pass
 - **that a flush of a space happens at all.** With `flush` left out all runs pass: QEMU forgets its whole TLB whenever the ASID changes
 - `run_user` without its first barrier, which was tried and passes; an SError at S-EL0; TF-A without `ENABLE_SVE_FOR_SWD`

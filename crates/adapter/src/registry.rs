@@ -3,6 +3,8 @@
 //! An entry has the index of its object in the core's table, so there is no second index to keep in step.
 use crate::config::*;
 #[cfg(verus_only)]
+use crate::promise::*;
+#[cfg(verus_only)]
 use crate::ram::Ram;
 use crate::ram::RamMap;
 use vstd::prelude::*;
@@ -351,6 +353,26 @@ pub proof fn forgotten_piece_is_free(pieces: Pieces, o: int, len: int)
         }
     }
     assert(free_at(after, p.first, len));
+    longs_after_update(pieces, o, None);
+}
+
+/// With one entry less there is no less room.
+pub proof fn room_grows(pieces: Pieces, o: int, len: int)
+    requires
+        0 <= o < pieces.len(),
+        room_for(pieces, len),
+    ensures
+        room_for(pieces.update(o, None), len),
+{
+    let first = choose|first: int| free_at(pieces, first, len);
+    let after = pieces.update(o, None);
+    assert forall|k: int| 0 <= k < after.len() implies (#[trigger] after[k] matches Some(p) ==> first + len <= p.first || p.first + p.len
+        <= first) by {
+        if k != o {
+            assert(after[k] == pieces[k]);
+        }
+    }
+    assert(free_at(after, first, len));
     longs_after_update(pieces, o, None);
 }
 
@@ -747,6 +769,181 @@ impl Registry {
         } else {
             ListStep::More { next: list[PAGE_WORDS - 1] }
         }
+    }
+
+    /// The next page of this memory. The caller has checked it.
+    pub fn take_page(&mut self, obj: usize, page: u64)
+        requires
+            old(self).wf(),
+            obj < MEMORIES,
+            old(self)@[obj as int] is Some,
+            !old(self)@[obj as int]->Some_0.complete(),
+        ensures
+            final(self).wf(),
+            final(self).pieces() == old(self).pieces(),
+            ({
+                let m = old(self)@[obj as int]->Some_0;
+                final(self)@ == old(self)@.update(obj as int, Some(Registered { pages: m.pages.push(page), ..m }))
+            }),
+    {
+        let ghost before = *self;
+        let ghost m = self@[obj as int]->Some_0;
+        assert(self@[obj as int] == self.at(obj as int));
+        let e = match self.entries[obj] {
+            Some(e) => e,
+            None => return,
+        };
+        assert(self.entries@[obj as int] == Some(e));
+        assert(e.fits());
+        self.pool[e.first + e.have] = page;
+        let entry = Entry { have: e.have + 1, ..e };
+        self.entries[obj] = Some(entry);
+        proof {
+            let taken = Registered { pages: m.pages.push(page), ..m };
+            assert(entry.with(self.pool@).pages =~= taken.pages);
+            assert forall|o: int| 0 <= o < MEMORIES && o != obj implies #[trigger] self@[o] == before@[o] by {
+                assert(self.entries@[o] == before.entries@[o]);
+                if let Some(f) = before.entries@[o] {
+                    assert(before.entries@[obj as int] is Some);
+                    assert(f.with(self.pool@).pages =~= f.with(before.pool@).pages);
+                }
+            }
+            assert(self@ =~= before@.update(obj as int, Some(taken)));
+            assert(self.pieces() =~= before.pieces());
+        }
+    }
+
+    /// The pages of `n` ranges, which begin at word `from`, are the next ones of this memory. False at the first page that is
+    /// not normal memory. Then the entry is of no use, and the caller forgets it.
+    pub fn take_ranges(&mut self, obj: usize, words: &[u64; PAGE_WORDS], from: usize, n: usize, map: &RamMap) -> (ok: bool)
+        requires
+            map.wf(),
+            old(self).wf(),
+            obj < MEMORIES,
+            from + 2 * n <= PAGE_WORDS,
+            old(self)@[obj as int] matches Some(m) && m.pages.len() + ranged(words@.skip(from as int), n as int).len() <= page_count(m.offset, m.size),
+        ensures
+            final(self).wf(),
+            final(self).pieces() == old(self).pieces(),
+            old(self)@[obj as int] matches Some(m) && final(self)@[obj as int] matches Some(z) && {
+                &&& final(self)@ == old(self)@.update(obj as int, Some(z))
+                &&& z == Registered { pages: z.pages, ..m }
+                &&& m.pages.len() <= z.pages.len() <= page_count(m.offset, m.size)
+                &&& forall|i: int| 0 <= i < m.pages.len() ==> z.pages[i] == m.pages[i]
+                &&& forall|i: int| m.pages.len() <= i < z.pages.len() ==> map@.normal(#[trigger] z.pages[i])
+                &&& ok ==> z.pages == m.pages + ranged(words@.skip(from as int), n as int)
+                &&& !ok ==> exists|i: int| 0 <= i < ranged(words@.skip(from as int), n as int).len() && !map@.normal(#[trigger] ranged(words@.skip(from as int), n as int)[i])
+            },
+    {
+        let ghost w = words@.skip(from as int);
+        let ghost before = *self;
+        let ghost m = self@[obj as int]->0;
+        let ghost all = ranged(w, n as int);
+        assert(self@ =~= before@.update(obj as int, Some(m)));
+        assert(m.pages + ranged(w, 0) =~= m.pages);
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                k <= n,
+                from + 2 * n <= PAGE_WORDS,
+                w == words@.skip(from as int),
+                before == *old(self),
+                obj < MEMORIES,
+                map.wf(),
+                all == ranged(w, n as int),
+                self.wf(),
+                self.pieces() == before.pieces(),
+                before@.len() == MEMORIES,
+                before@[obj as int] == Some(m),
+                m.pages.len() + all.len() <= page_count(m.offset, m.size),
+                self@ == before@.update(obj as int, Some(Registered { pages: m.pages + ranged(w, k as int), ..m })),
+                forall|i: int| 0 <= i < ranged(w, k as int).len() ==> map@.normal(#[trigger] ranged(w, k as int)[i]),
+            decreases n - k,
+        {
+            let start = words[from + 2 * k];
+            let count = words[from + 2 * k + 1] % 0x1_0000_0000;
+            assert(start == w[2 * k as int] && count == w[2 * k + 1] % 0x1_0000_0000);
+            let ghost head = ranged(w, k as int);
+            let ghost new = run(start, count as nat);
+            let mut i: u64 = 0;
+            let mut page = start;
+            proof {
+                assert(ranged(w, k + 1) == head + new);
+                ranged_grows(w, k + 1, n as int);
+                assert(head + new.take(0) =~= head);
+                assert(m.pages + (head + new.take(0)) =~= m.pages + head);
+            }
+            while i < count
+                invariant
+                    i <= count,
+                    before == *old(self),
+                    k < n,
+                    w == words@.skip(from as int),
+                    obj < MEMORIES,
+                    map.wf(),
+                    all == ranged(w, n as int),
+                    head == ranged(w, k as int),
+                    new == run(start, count as nat),
+                    ranged(w, k + 1) == head + new,
+                    (head + new).len() <= all.len(),
+                    head + new == all.take((head + new).len() as int),
+                    self.wf(),
+                    self.pieces() == before.pieces(),
+                    before@.len() == MEMORIES,
+                    before@[obj as int] == Some(m),
+                    m.pages.len() + all.len() <= page_count(m.offset, m.size),
+                    self@ == before@.update(obj as int, Some(Registered { pages: m.pages + (head + new.take(i as int)), ..m })),
+                    forall|j: int| 0 <= j < head.len() ==> map@.normal(#[trigger] head[j]),
+                    forall|j: int| 0 <= j < i ==> map@.normal(#[trigger] new[j]),
+                    i < count ==> page == start + i * PAGE,
+                    page == start + i * PAGE || i == count,
+                decreases count - i,
+            {
+                if !map.is_normal(page) {
+                    proof {
+                        let j = head.len() + i;
+                        assert((head + new)[j as int] == new[i as int]);
+                        assert(all[j as int] == page);
+                        assert(!map@.normal(ranged(words@.skip(from as int), n as int)[j as int]));
+                        let z = self@[obj as int]->0;
+                        assert(self@ =~= before@.update(obj as int, Some(z)));
+                    }
+                    return false;
+                }
+                self.take_page(obj, page);
+                proof {
+                    assert(new[i as int] == page);
+                    assert((m.pages + (head + new.take(i as int))).push(page) =~= m.pages + (head + new.take(i + 1)));
+                    assert(self@ =~= before@.update(obj as int, Some(Registered { pages: m.pages + (head + new.take(i + 1)), ..m })));
+                }
+                page += PAGE;
+                i += 1;
+            }
+            proof {
+                assert(new.take(count as int) =~= new);
+            }
+            k += 1;
+        }
+        true
+    }
+
+    /// The name and the handle of this memory.
+    pub fn names(&self, obj: usize) -> (r: Option<(u64, u32)>)
+        requires
+            self.wf(),
+            obj < MEMORIES,
+        ensures
+            match r {
+                Some((cookie, handle)) => self@[obj as int] matches Some(m) && m.cookie == cookie && m.handle == handle,
+                None => self@[obj as int] is None,
+            },
+    {
+        assert(self@[obj as int] == self.at(obj as int));
+        let e = match self.entries[obj] {
+            Some(e) => e,
+            None => return None,
+        };
+        Some((e.cookie, e.handle))
     }
 
     /// Where a message at byte `at` of this memory lies.

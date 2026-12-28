@@ -4,6 +4,7 @@
 //! What OP-TEE does is taken from its interface file optee_smc.h, with one exception: to an unknown
 //! yielding call OP-TEE answers EBADCMD, where that file and the convention ask for UNKNOWN.
 use crate::console::{print, println};
+use crate::ffa_tests::*;
 use crate::framework::{check, Test, TestResult};
 use crate::hostile::*;
 use crate::session::*;
@@ -15,12 +16,14 @@ pub const STAGE1: bool = cfg!(feature = "expect-stage1");
 /// Stage 2 runs the test TA. docs/TA.md says what it does.
 pub const STAGE2: bool = cfg!(feature = "expect-stage2");
 pub const VERUSTY: bool = STAGE1 || STAGE2;
-pub const EXPECT: &str = if STAGE1 {
-    "stage1"
-} else if STAGE2 {
-    "stage2"
-} else {
-    "optee"
+/// BL32 is asked by FF-A, and is the manager of partitions itself. Otherwise by SMC.
+pub const FFA: bool = cfg!(feature = "ffa");
+pub const EXPECT: &str = match (STAGE1, STAGE2, FFA) {
+    (true, ..) => "stage1",
+    (_, true, false) => "stage2",
+    (_, true, true) => "stage2-ffa",
+    (_, _, true) => "optee-ffa",
+    _ => "optee",
 };
 /// Fixed, so that a failure can be repeated.
 pub const SEED: u64 = 0x5645_5255_5354_5931;
@@ -32,10 +35,20 @@ macro_rules! tests {
     };
 }
 /// In the order in which they run. Without a TA there are no sessions.
-pub static TESTS: &[&[Test]] = if STAGE1 {
+pub static TESTS: &[&[Test]] = if FFA && VERUSTY {
+    &[
+        FFA_CALLS,
+        FFA_CALLS_OF_VERUSTY,
+        SESSIONS,
+        SESSIONS_OF_VERUSTY,
+        FFA_MEMORY_OF_VERUSTY,
+    ]
+} else if FFA {
+    &[FFA_CALLS, SESSIONS]
+} else if STAGE1 {
     &[CALLS, REPORT]
 } else if STAGE2 {
-    &[CALLS, SESSIONS, SESSIONS_OF_VERUSTY, REPORT]
+    &[CALLS, SESSIONS, NO_ROOM, SESSIONS_OF_VERUSTY, REPORT]
 } else {
     &[CALLS, SESSIONS, REPORT]
 };
@@ -90,6 +103,8 @@ tests![SESSIONS:
     guessed_sessions,
     memory_for_a_ta,
     interrupted_call,
+    interrupted_call_on_the_second_core,
+    core_off_during_a_call,
     forged_tickets,
     answers_to_requests,
     waiter_without_wake_up,
@@ -99,8 +114,9 @@ tests![SESSIONS:
     race_two_clients,
     calls_beside_a_ta,
 ];
+// By FF-A every message has room for a request.
+tests![NO_ROOM: ta_without_room_for_a_request];
 tests![SESSIONS_OF_VERUSTY:
-    ta_without_room_for_a_request,
     bad_parameters_for_a_ta,
     used_tickets,
     memory_in_use,
@@ -111,8 +127,43 @@ tests![SESSIONS_OF_VERUSTY:
     race_parameters,
     text_of_a_ta,
     system_instructions,
+    system_instructions_on_the_second_core,
 ];
 tests![REPORT: register_report];
+tests![FFA_CALLS:
+    ffa_version,
+    psci_version,
+    smccc_version,
+    ffa_ids,
+    ffa_buffers,
+    ffa_partitions,
+    ffa_partition_list,
+    ffa_unknown_functions,
+    ffa_messages,
+    ffa_message_place,
+    open_session_unknown_ta,
+    open_session_malformed,
+    commands_without_session,
+    unknown_commands,
+    ffa_share_use_reclaim,
+    ffa_bad_registers,
+    ffa_bad_descriptors,
+    ffa_bad_ranges,
+    ffa_fragments,
+    ffa_handles,
+    ffa_reclaim_during_a_call,
+    ffa_two_handles_for_one_page,
+    ffa_full_table,
+    ffa_share_race,
+];
+tests![FFA_CALLS_OF_VERUSTY:
+    ffa_features,
+    ffa_version_is_a_new_start,
+    ffa_every_bit_of_a_descriptor,
+    ffa_every_length,
+    ffa_random_calls,
+];
+tests![FFA_MEMORY_OF_VERUSTY: ffa_large_calls_wait];
 
 pub const UNKNOWN: u32 = 0xffff_ffff;
 pub const OK: u32 = 0;

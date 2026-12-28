@@ -6,6 +6,8 @@ use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use arm_sysregs::el1::accessors::read_mpidr_el1;
+
 /// General registers around an SMC. The assembly relies on x being first.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -55,7 +57,7 @@ struct Probe {
 }
 
 struct ProbeCell(UnsafeCell<Probe>);
-// SAFETY: one core, interrupts masked, and only `smc` below touches it.
+// SAFETY: one core at a time, see `second_core::run`, interrupts masked, and only `smc` below touches it.
 unsafe impl Sync for ProbeCell {}
 
 /// Fixed address: after the SMC no register can be trusted to hold a pointer.
@@ -379,8 +381,9 @@ static ALARM: AtomicU64 = AtomicU64::new(0);
 /// crates that we have already, for these few registers.
 pub fn interrupt_after(microseconds: Option<u64>) {
     const DISTRIBUTOR: u64 = 0x0800_0000;
-    /// Of the first core: the frame for its own interrupts.
+    /// Of the first core: the frame for its own interrupts. Those of the others follow.
     const REDISTRIBUTOR: u64 = 0x080b_0000;
+    const NEXT_CORE: u64 = 0x2_0000;
     const TIMER: u64 = 27;
     let Some(microseconds) = microseconds else {
         ALARM.store(0, Relaxed);
@@ -392,8 +395,9 @@ pub fn interrupt_after(microseconds: Option<u64>) {
         let distributor = DISTRIBUTOR as *mut u32;
         // Non-secure group 1 on, with affinity routing.
         distributor.write_volatile(distributor.read_volatile() | 0x12);
-        ((REDISTRIBUTOR + 0x400 + TIMER) as *mut u8).write_volatile(0x80);
-        ((REDISTRIBUTOR + 0x100) as *mut u32).write_volatile(1 << TIMER);
+        let mine = REDISTRIBUTOR + NEXT_CORE * (read_mpidr_el1().bits() & 0xff);
+        ((mine + 0x400 + TIMER) as *mut u8).write_volatile(0x80);
+        ((mine + 0x100) as *mut u32).write_volatile(1 << TIMER);
         asm!(
             "msr s3_0_c12_c12_5, {one}", // ICC_SRE_EL1
             "isb",
@@ -450,7 +454,8 @@ pub unsafe extern "C" fn second_entry() -> ! {
     )
 }
 
-const SECOND_STACK_SIZE: usize = 0x8000;
+/// As much as the first core has, since it can run the same tests.
+const SECOND_STACK_SIZE: usize = 0x2_0000;
 #[repr(C, align(16))]
 struct SecondStack(UnsafeCell<[u8; SECOND_STACK_SIZE]>);
 // SAFETY: only the second core uses it, as its stack.

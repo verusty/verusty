@@ -5,7 +5,9 @@
   run-qemu.py ELF --rebind       the same, and then takes Linux's driver away from us and gives it back, many times
   run-qemu.py ELF --power-cycle  the same with two cores, each off and on, a reboot and a power-off
   run-qemu.py ELF --client       client/client.c, a client of libteec, runs all its cases against the test TA
+  run-qemu.py ELF --kexec        some of these cases, then Linux starts another Linux in its place, and there all cases
   run-qemu.py ELF --measure      it measures the way from the TA to the service, with one instruction for each ns
+  run-qemu.py ELF --ffa          Linux's driver reaches us by FF-A, through another TF-A. With all of the above, and with --optee
   run-qemu.py --optee            the OP-TEE of the pinned boot images, as a control. Also with --client
   run-qemu.py ELF --bl33 FILE    another program in place of U-Boot and Linux
   run-qemu.py --self-test        checks how this script judges the consoles; needs no QEMU
@@ -43,12 +45,16 @@ MACHINE = "virt,acpi=off,secure=on,mte=off,gic-version=3,virtualization="
 KERNEL_ADDRESS = 0x42200000
 RAMDISK_ADDRESS = 0x45000000
 CONSOLES = ("normal", "secure")
+# With --ffa these have to come from a folder of their own. With the TF-A for SMC, Linux would find us all the same.
+FFA_IMAGES = ["bl1.bin", "bl2.bin", "bl31.bin", "tos_fw_config.dtb"]
 FAILURES = [
     ("normal", "Kernel panic"),
     ("normal", '" handler, esr'),  # an exception in U-Boot
     ("normal", "failed to come online"),  # Linux goes on without the core
     ("normal", "Call trace:"),  # any warning of Linux that it thinks serious
     ("normal", "unregister shm"),  # Linux's TEE driver could not take shared memory back
+    ("normal", "Unregister SHM"),  # the same by FF-A, in two steps
+    ("normal", "mem_reclaim: 0x"),
     ("secure", "verusty: panic"),
     ("secure", "verusty: exception"),
     ("secure", "verusty: unexpected"),
@@ -59,6 +65,8 @@ FAILURES = [
 GOODBYES = (b"QEMU System Power off: with GPIO", b"QEMU System Reset: with GPIO")
 # What Linux's driver says once it has found /firmware/optee, and when it has accepted us. Each once in a boot.
 PROBE = "optee: probing for conduit method"
+# The same with --ffa, where the first driver is that of FF-A, which finds a partition for the second one.
+FFA_PROBE = {"verusty": "ARM FF-A: Firmware version 1.1 found", "optee": "ARM FF-A: Firmware version 1.2 found"}
 READY = "optee: initialized driver"
 # Linux has found our memory in the device tree, and maps it nowhere. Also once in a boot. Nothing else would show if
 # this were missing, since on QEMU that range is no memory for Linux anyway.
@@ -76,12 +84,19 @@ START = re.compile(rb"Verusty \d|OP-TEE version:")
 # first. Of the kernel's messages only warnings and errors are shown meanwhile, so that many "initialized driver" do
 # not look like boots.
 REBINDS = 260
-REBIND = (f"dmesg -n 5; killall -q tee-supplicant; cd /sys/bus/platform/drivers/optee; n=0; for i in $(seq {REBINDS}); do "
-          "echo firmware:optee > unbind && [ ! -e /dev/tee0 ] && echo firmware:optee > bind && "
+REBIND = (f"dmesg -n 5; killall -q tee-supplicant; cd /sys/bus/platform/drivers/optee; d=firmware:optee; n=0; for i in $(seq {REBINDS}); do "
+          "echo $d > unbind && [ ! -e /dev/tee0 ] && echo $d > bind && "
           "optee_example_hello_world 2>&1 | grep -q 'failed with code 0xffff0008 origin 0x3$' && n=$((n+1)); done; "
           "dmesg -n 7; echo rebound=$n")
 REBOUND = f"rebound={REBINDS}\r\n"
 REBIND_INPUTS = [("login:", "root"), ("# ", REBIND)]
+
+
+def by_ffa(inputs):
+    """The same lines for --ffa. There the driver sits on another bus, which numbers its devices."""
+    platform = "cd /sys/bus/platform/drivers/optee; d=firmware:optee;"
+    return [(text, line.replace(platform, "cd /sys/bus/arm_ffa/drivers/optee; d=$(ls -d arm-ffa-*);")) for text, line in inputs]
+
 
 # What to do on the normal console for --power-cycle: (text to wait for, line to type). The shell echoes each
 # line, so what we wait for must not stand in it.
@@ -118,6 +133,26 @@ POWER_CYCLE_REPORT = [
 ]
 
 
+# --small-manifest: BL32's manifest says that the image has 256 bytes. TF-A then refuses the entry for the other cores, and
+# Verusty has to stop and say why, before Linux starts.
+IMAGE_SIZE, SMALL_SIZE = 0xf00000, 0x100
+TOO_SMALL = "Is binary_size in the manifest too small?"
+STARTED = "Starting kernel"
+
+
+def with_small_size(manifest):
+    """The compiled manifest with another binary_size, which has to be there once. All numbers are of 32 bits, high byte first."""
+    size = IMAGE_SIZE.to_bytes(4, "big")
+    if manifest.count(size) != 1:
+        raise OSError("the manifest does not have the size that docs/BOOT.md asks for")
+    return manifest.replace(size, SMALL_SIZE.to_bytes(4, "big"))
+
+
+def power_cycle_report(ffa):
+    """By FF-A nobody tells the manager that the machine is about to stop."""
+    return [line for line in POWER_CYCLE_REPORT if not (ffa and line.startswith("verusty: system "))]
+
+
 # The client. The shell echoes the command, so that must not look like an answer. Only warnings of the kernel are
 # shown, so that they do not get in between.
 CLIENT = "dmesg -n 5; verusty-client {}"
@@ -129,16 +164,39 @@ CLIENT_CASES = """
 """.split()
 # Those that need the test TA of Verusty. The first one comes before all others.
 CLIENT_CASES_FIRST = ["no_more_buffers"]
+# By SMC each of so many buffers would need a place in our table.
+CLIENT_CASES_FFA = ["many_small_buffers"]
 CLIENT_CASES_OURS = """
     describe session_word refused_open echo bad_system_calls crashes crash_beside_others crash_under_load
 """.split()
+# For --kexec. The first kernel has to end all its clients, as what they leave open stays open. The last line is only there so
+# that we wait for the end of the second client. By FF-A Linux's driver waits in its shutdown until nobody uses
+# /dev/teepriv0, so tee-supplicant has to go first, as for an unbind.
+CLIENT_CASES_KEXEC = ["registered_memory", "two_clients", "killed_client"]
+KEXEC = "killall -q tee-supplicant; sleep 1; verusty-client kexec"
+KEXEC_DONE = "after=2\r\n"
+KEXEC_FILES = "boot/Image", "boot/initrd"
+BOOTED = b"Booting Linux on physical CPU"
+
+
+def kexec_inputs(kind):
+    return [
+        ("login:", "root"),
+        ("# ", CLIENT.format(" ".join([kind, *CLIENT_CASES_KEXEC]))),
+        (CLIENT_END, KEXEC),
+        ("login:", "root"),
+        ("# ", CLIENT.format(kind)),
+        (CLIENT_END, "echo after=$((1+1))"),
+    ]
+
+
 MEASURED = ["empty system call", "service, 0 bytes", "service, 64 bytes", "service, 4096 bytes"]
 EL2 = "CPU: All CPU(s) started at EL2"
 
 
 def client_cases(kind):
-    ours = kind == "verusty"
-    return [*CLIENT_CASES_FIRST * ours, *CLIENT_CASES, *CLIENT_CASES_OURS * ours, "vector_registers"]
+    ours = kind != "optee"
+    return [*CLIENT_CASES_FIRST * ours, *CLIENT_CASES_FFA * (kind == "verusty-ffa"), *CLIENT_CASES, *CLIENT_CASES_OURS * ours, "vector_registers"]
 
 
 def console_text(value):
@@ -152,6 +210,9 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("elf", nargs="?", help="ELF file of Verusty")
     parser.add_argument("--optee", action="store_true", help="run the pinned OP-TEE instead")
+    parser.add_argument("--ffa", action="store_true",
+                        help="TF-A hands on only calls of FF-A, and Verusty or OP-TEE is the manager of partitions. The images of TF-A "
+                        "come from the folder ffa of the stack, or ffa-optee, see docs/TESTING.md")
     parser.add_argument("--bl33", metavar="FILE", help="raw image to run in place of U-Boot, loaded at 0x60000000")
     parser.add_argument("--smp", type=int, metavar="N", help="number of cores (default 1)")
     parser.add_argument("--rebind", action="store_true",
@@ -164,11 +225,16 @@ def parse_args():
     parser.add_argument("--client", action="store_true",
                         help="build client/client.c, put it into the guest and run all its cases. Needs a cross "
                         "compiler, $VERUSTY_CC or aarch64-linux-gnu-gcc")
-    parser.add_argument("--case", action="append", default=[], choices=CLIENT_CASES_FIRST + CLIENT_CASES + CLIENT_CASES_OURS, metavar="NAME",
+    parser.add_argument("--case", action="append", default=[], choices=client_cases("verusty-ffa")[:-1], metavar="NAME",
                         help="with --client: only this case; may be repeated")
+    parser.add_argument("--kexec", action="store_true",
+                        help="a few cases of the client, then a kexec with the same kernel, and all cases there. Verusty goes on "
+                        "meanwhile, and must not notice")
     parser.add_argument("--measure", action="store_true",
                         help="as --client, but only measure system calls and the service, twice, on one core. QEMU counts "
                         "one ns for each instruction, so this is a lower bound and no time of a real machine")
+    parser.add_argument("--small-manifest", action="store_true",
+                        help="with --ffa: a manifest with too small an image. Verusty has to stop with a message that says so")
     parser.add_argument("--el2", action="store_true", help="a machine with virtualization=true, where Linux runs at EL2")
     parser.add_argument("--dirty", action="store_true",
                         help="fill the memory that Verusty has to clear with 0xff, see mkimage.py")
@@ -188,13 +254,23 @@ def parse_args():
     parser.add_argument("--logs", metavar="FOLDER", help="keep both consoles and QEMU's messages there")
     parser.add_argument("--show", action="store_true", help="copy the normal console to the terminal")
     args = parser.parse_args()
-    args.kind = "optee" if args.optee else "verusty"
+    args.kind = "optee" if args.optee else "verusty-ffa" if args.ffa else "verusty"
+    args.probe = FFA_PROBE["optee" if args.optee else "verusty"] if args.ffa else PROBE
     if args.client or args.measure:
         if args.bl33 or args.inputs or args.expect or args.power_cycle or args.rebind or args.client == args.measure:
             parser.error("--client and --measure fix program, input and expected texts, and only one of them is possible")
         if args.measure and (args.optee or args.smp):
             parser.error("--measure is for Verusty on one core")
         args.inputs = [("login:", "root"), ("# ", CLIENT.format(" ".join(["measure" if args.measure else args.kind, *args.case])))]
+    if args.kexec:
+        if args.optee or args.bl33 or args.inputs or args.expect or args.power_cycle or args.rebind or args.client or args.measure:
+            parser.error("--kexec is for Verusty, and fixes program, input and expected texts")
+        args.inputs = kexec_inputs(args.kind)
+    if args.small_manifest:
+        if args.kexec or not args.ffa or args.optee or args.bl33 or args.inputs or args.expect or args.power_cycle or args.rebind:
+            parser.error("--small-manifest is for Verusty by FF-A, and fixes input and expected texts")
+        args.expect = [("secure", "Verusty"), ("secure", TOO_SMALL)]
+        args.fail.append(("normal", STARTED))
     if args.power_cycle or args.rebind:
         # Not for the control: with it, Linux can wait for more than 30 s in its own shutdown code, and when it
         # unbinds the driver.
@@ -207,9 +283,14 @@ def parse_args():
         args.smp = 2
         args.dirty = True
         args.inputs = POWER_CYCLE_INPUTS
+    if args.ffa:
+        args.inputs = by_ffa(args.inputs)
+        if not args.optee:
+            # Verusty then leaves out /firmware/optee. With it Linux would try the way by SMC first, and log a failure.
+            args.fail.append(("normal", PROBE))
     args.smp = args.smp or 1
     # Looked at when all texts have appeared. A caller with own texts may stop before the probe.
-    args.boots = 0 if args.bl33 or args.expect is not None else 2 if args.power_cycle else 1
+    args.boots = 0 if args.bl33 or args.expect is not None else 2 if args.power_cycle or args.kexec else 1
     if bool(args.elf) == args.optee:
         parser.error("give either an ELF file or --optee")
     if not args.stack:
@@ -223,6 +304,8 @@ def parse_args():
             args.expect.append(("normal", REBOUND))
         if args.client or args.measure:
             args.expect.append(("normal", CLIENT_END))
+        if args.kexec:
+            args.expect.append(("normal", KEXEC_DONE))
         if args.el2:
             args.expect.append(("normal", EL2))
     return args
@@ -263,9 +346,9 @@ def cpio_file(archive, name):
     raise OSError(f"no {name} in the root file system")
 
 
-def add_client(run):
+def add_client(run, kexec):
     """Builds the client against the libteec that is in the guest, and appends a second archive to the root file system.
-    Linux unpacks both, so the pinned image stays as it is."""
+    Linux unpacks both, so the pinned image stays as it is. With `kexec` a third one has the kernel and the first two."""
     old = (run / "rootfs.cpio.gz").read_bytes()
     library = run / "libteec.so.2"
     library.write_bytes(cpio_file(gzip.decompress(old), "usr/lib/libteec.so.2.0.0"))
@@ -278,24 +361,40 @@ def add_client(run):
     new = cpio_entry("usr/bin/verusty-client", 0o100755, (run / "client").read_bytes()) + cpio_entry("TRAILER!!!", 0, b"")
     # A new file, since the old one is a link to the pinned image.
     (run / "rootfs.cpio.gz").unlink()
-    (run / "rootfs.cpio.gz").write_bytes(old + gzip.compress(new, 1))
+    files = old + gzip.compress(new, 1)
+    if kexec:
+        contents = (run / "Image").read_bytes(), files
+        more = [cpio_entry("boot", 0o040755, b""), *(cpio_entry(name, 0o100644, data) for name, data in zip(KEXEC_FILES, contents))]
+        files += gzip.compress(b"".join(more) + cpio_entry("TRAILER!!!", 0, b""), 1)
+    (run / "rootfs.cpio.gz").write_bytes(files)
 
 
 def make_run_folder(run, args):
     replaced = {"bl33.bin"} if args.bl33 else set()
     if args.elf:
         replaced |= {"bl32.bin", "bl32_extra1.bin", "bl32_extra2.bin"}
-    for file in pathlib.Path(args.stack).resolve(strict=True).iterdir():
-        if file.name not in replaced:
-            (run / file.name).symlink_to(file)
+    stack = pathlib.Path(args.stack).resolve(strict=True)
+    files = {file.name: file for file in stack.iterdir() if file.is_file()}
+    if args.ffa:
+        own = stack / ("ffa-optee" if args.optee else "ffa")
+        files |= {name: own / name for name in FFA_IMAGES}
+        files |= {file.name: file for file in own.iterdir()}
+    for name, file in files.items():
+        if name not in replaced:
+            (run / name).symlink_to(file.resolve(strict=True))
     if args.elf:
         mkimage.write_images(args.elf, run, args.dirty)
         (run / "bl32_extra2.bin").write_bytes(b"")
+    if args.small_manifest:
+        manifest = run / "tos_fw_config.dtb"
+        data = with_small_size(manifest.read_bytes())
+        manifest.unlink()  # a link
+        manifest.write_bytes(data)
     if args.bl33:
         shutil.copyfile(args.bl33, run / "bl33.bin")
         return
-    if args.client or args.measure:
-        add_client(run)
+    if args.client or args.measure or args.kexec:
+        add_client(run, args.kexec)
     # Made here, since the pinned images hold only the plain files. The addresses are those of OP-TEE's build.
     kernel, ramdisk = 2, 3
     for source, target, name, kind, compression, address in [
@@ -356,8 +455,8 @@ class Guest:
         self.selector.close()
 
 
-def tf_a_panicked(secure, normal):
-    """Whether TF-A reported a panic, other than the one with which each boot may end."""
+def tf_a_panicked(secure, normal, ffa=False):
+    """Whether TF-A reported a panic, other than the one with which each boot may end. By FF-A Verusty does not say that it ends."""
     goodbyes = sum(normal.count(text) for text in GOODBYES)
     ended = 0
     for panic in re.finditer(b"PANIC", secure):
@@ -368,37 +467,38 @@ def tf_a_panicked(secure, normal):
         ended = len(starts)
         # Verusty is told before TF-A says goodbye, so here the order can be checked on one console.
         this_boot = secure[starts[-1].start():panic.start()]
-        if this_boot.startswith(b"Verusty") and b"verusty: system " not in this_boot:
+        if not ffa and this_boot.startswith(b"Verusty") and b"verusty: system " not in this_boot:
             return True
     return False
 
 
-def failure(texts, failures):
+def failure(texts, failures, ffa=False):
     """The first failure on the consoles, or None."""
     for console, text in failures:
         if text.encode() in texts[console]:
             return f"failure text on the {console} console: {text!r}"
-    if tf_a_panicked(texts["secure"], texts["normal"]):
+    if tf_a_panicked(texts["secure"], texts["normal"], ffa):
         return "TF-A panicked, see the secure console"
     return None
 
 
-def wrong_report(secure):
+def wrong_report(secure, ffa=False):
     """What Verusty reported wrongly during --power-cycle, or None."""
     report = re.findall(r"Verusty \d[^\r\n]*|verusty: [^\r\n]*", secure.decode(errors="replace"))
-    for n, want in enumerate(POWER_CYCLE_REPORT):
+    wanted = power_cycle_report(ffa)
+    for n, want in enumerate(wanted):
         got = report[n] if n < len(report) else "nothing"
         if not re.fullmatch(want, got):
             return f"report {n + 1} of Verusty should match {want!r}, but is {got!r}"
-    if len(report) > len(POWER_CYCLE_REPORT):
-        return f"Verusty reported more than expected: {report[len(POWER_CYCLE_REPORT)]!r}"
+    if len(report) > len(wanted):
+        return f"Verusty reported more than expected: {report[len(wanted)]!r}"
     return None
 
 
-def wrong_boots(normal, boots, verusty):
+def wrong_boots(normal, boots, verusty, probe=PROBE):
     """What Linux did wrongly in this many boots, or None. In each it probes its driver once. With Verusty it also
     has to find the reserved memory."""
-    probed, ready, reserved = (normal.count(text.encode()) for text in (PROBE, READY, RESERVED))
+    probed, ready, reserved = (normal.count(text.encode()) for text in (probe, READY, RESERVED))
     if probed != boots or ready != boots:
         return f"in {boots} boots Linux probed its optee driver {probed} times and initialised it {ready} times"
     if verusty and reserved != boots:
@@ -425,6 +525,20 @@ def wrong_client(normal, kind, only=()):
     return None
 
 
+def wrong_kexec(normal, secure, kind):
+    """What is wrong with the two clients of --kexec, or with Verusty, which must not start again."""
+    boots = normal.split(BOOTED)[1:]
+    if len(boots) != 2:
+        return f"Linux began {len(boots)} times, not twice"
+    if len(START.findall(secure)) != 1:
+        return "Verusty began again, so this was no kexec"
+    for name, boot, only in [("first", boots[0], CLIENT_CASES_KEXEC), ("second", boots[1], ())]:
+        problem = wrong_client(boot, kind, only)
+        if problem:
+            return f"{name} kernel: {problem}"
+    return None
+
+
 def wrong_measurement(normal):
     """The same for --measure. Both rounds have to agree, and more bytes have to take longer."""
     lines = client_lines(normal)
@@ -442,11 +556,13 @@ def wrong_measurement(normal):
 
 
 def judge_client(guest, args):
-    if not (args.client or args.measure):
+    if not (args.client or args.measure or args.kexec):
         return None
     normal = guest.text("normal")
     for line in client_lines(normal):
         print(f"client: {line}")
+    if args.kexec:
+        return wrong_kexec(normal, guest.text("secure"), args.kind)
     return wrong_measurement(normal) if args.measure else wrong_client(normal, args.kind, args.case)
 
 
@@ -471,7 +587,9 @@ def watch(guest, args):
             if more and args.show:
                 sys.stdout.buffer.write(more)
         texts = {"secure": secure, "normal": guest.text("normal")}
-        problem = failure(texts, FAILURES + args.fail)
+        # With --small-manifest a panic is what we want, and the expected text is in its message.
+        known = [f for f in FAILURES if not (args.small_manifest and f[1] == "verusty: panic")]
+        problem = failure(texts, known + args.fail, args.ffa)
         if problem:
             return problem
         for console, text in list(missing):
@@ -488,7 +606,7 @@ def watch(guest, args):
             status = guest.process.wait()
             if waiting or status:
                 return f"QEMU ended with status {status}, still waiting for {waiting}"
-            return wrong_report(guest.text("secure")) if args.power_cycle else None
+            return wrong_report(guest.text("secure"), args.ffa) if args.power_cycle else None
         if args.power_cycle:
             waiting.append("QEMU to end")
         if not waiting:
@@ -501,7 +619,7 @@ def watch(guest, args):
 
 def judge_boots(guest, args):
     """At the end of `watch`, if all else went well."""
-    problem = wrong_boots(guest.text("normal"), args.boots, not args.optee) if args.boots else None
+    problem = wrong_boots(guest.text("normal"), args.boots, not args.optee, args.probe) if args.boots else None
     if args.boots and not problem:
         print(f"run-qemu: in each of {args.boots} boots: {READY!r}")
     return problem
@@ -510,7 +628,7 @@ def judge_boots(guest, args):
 def self_test_client():
     """Good and broken results of the client. Returns what was judged wrongly."""
     bad = []
-    for kind in ("verusty", "optee"):
+    for kind in ("verusty", "verusty-ffa", "optee"):
         cases = [f"client: case {name} ok 0.12 s" for name in client_cases(kind)]
         good = ["# dmesg -n 5; verusty-client x", f"client: begin {kind}", *cases, f"client: end ok={len(cases)} failed=0", "# "]
         noted = good[:3] + ["client: note 3 units"] + good[3:]
@@ -530,6 +648,20 @@ def self_test_client():
         bad.append("only one case")
     if not wrong_client("\r\n".join(good).encode(), "verusty"):
         bad.append("the cases for OP-TEE pass for Verusty")
+    if set(client_cases("verusty-ffa")) - set(client_cases("verusty")) != {"many_small_buffers"}:
+        bad.append("the case that only FF-A can pass")
+
+    def ran(names):
+        return "\r\n".join(["client: begin verusty", *(f"client: case {name} ok 0.12 s" for name in names), f"client: end ok={len(names)} failed=0"]).encode()
+
+    one, all_cases = ran([*CLIENT_CASES_KEXEC, "vector_registers"]), ran(client_cases("verusty"))
+    start = b"Verusty 0.1.0, debug build\r\n"
+    for normal, secure, good in [
+            (BOOTED + one + BOOTED + all_cases, start, True), (BOOTED + one + all_cases, start, False), (BOOTED + one, start, False),
+            (BOOTED + one + BOOTED, start, False), (BOOTED + BOOTED + all_cases, start, False), (BOOTED + all_cases + BOOTED + one, start, False),
+            (BOOTED + one + BOOTED + all_cases, start * 2, False), (BOOTED + one + BOOTED + all_cases + BOOTED, start, False)]:
+        if (wrong_kexec(normal, secure, "verusty") is None) != good:
+            bad.append(f"kexec {len(normal)} bytes, {len(secure)}")
 
     def measured(first, second):
         lines = [f"measured {name}: {ns} ns" for name, ns in zip(MEASURED * 2, first + second)]
@@ -571,6 +703,16 @@ def self_test():
         ("in the second boot of OP-TEE", optee + panic + optee + panic, again, True),
     ]
     bad = [name for name, secure, normal, want in cases if tf_a_panicked(secure, normal) != want]
+    # By FF-A Verusty says nothing before the end, so only the goodbyes on the other console count.
+    for name, secure, normal, want in [
+            ("no panic", verusty, b"", False), ("after the power-off", verusty + panic, bye, False),
+            ("reset and power-off", verusty + panic + verusty + panic, again + bye, False),
+            ("no goodbye", verusty + panic, b"", True), ("twice in one boot", verusty + panic + panic, bye, True),
+            ("before any boot", panic, bye, True), ("in the second boot", verusty + verusty + panic, again, True)]:
+        if tf_a_panicked(secure, normal, True) != want:
+            bad.append(f"by FF-A, {name}")
+    if not tf_a_panicked(verusty + panic, bye):
+        bad.append("a panic by SMC that Verusty did not announce")
     for console, text in FAILURES:
         texts = {name: b"" for name in CONSOLES}
         texts[console] = b"x " + text.encode() + b" x"
@@ -579,12 +721,17 @@ def self_test():
 
     version = "Verusty 0.1.0, debug build"
     checked = CHECKED + "501 pages mapped as planned, 9000 of 98304 bytes of the stack used"
-    lines = [{BOOT[0]: version, BOOT[1]: checked}.get(line, line) for line in POWER_CYCLE_REPORT]
-    if wrong_report("\r\n".join(lines).encode()):
-        bad.append("the good report was refused")
-    broken = [lines[:n] + lines[n + 1:] for n in range(len(lines))]
-    broken += [lines[:n] + ["verusty: x"] + lines[n:] for n in range(len(lines) + 1)]
-    bad += [f"broken report {n}" for n, report in enumerate(broken) if not wrong_report("\r\n".join(report).encode())]
+    good = {}
+    for ffa in (False, True):
+        lines = [{BOOT[0]: version, BOOT[1]: checked}.get(line, line) for line in power_cycle_report(ffa)]
+        good[ffa] = "\r\n".join(lines).encode()
+        if wrong_report(good[ffa], ffa):
+            bad.append("the good report was refused")
+        broken = [lines[:n] + lines[n + 1:] for n in range(len(lines))]
+        broken += [lines[:n] + ["verusty: x"] + lines[n:] for n in range(len(lines) + 1)]
+        bad += [f"broken report {n}" for n, report in enumerate(broken) if not wrong_report("\r\n".join(report).encode(), ffa)]
+    if not wrong_report(good[True], False) or not wrong_report(good[False], True):
+        bad.append("the report of one way passes for the other")
     probe, ready, found = PROBE.encode(), READY.encode(), RESERVED.encode()
     for normal, boots, good in [
             (probe + ready, 1, True), (probe + b"optee: api uid mismatch", 1, False), (probe, 1, False), (b"", 1, False),
@@ -594,11 +741,35 @@ def self_test():
             bad.append(f"driver {normal}, {boots} boots")
         if not wrong_boots(normal, boots, True) or not wrong_boots(found * (boots + 1) + normal, boots, True):
             bad.append(f"reserved memory {normal}, {boots} boots")
+    for kind, probe in FFA_PROBE.items():
+        ours = kind == "verusty"
+        normal = (RESERVED if ours else "").encode() + probe.encode() + READY.encode()
+        if wrong_boots(normal, 1, ours, probe) or not wrong_boots(normal, 1, ours) or not wrong_boots(normal, 2, ours, probe):
+            bad.append(f"driver of {kind} by FF-A")
+        # The other way of the driver was taken, or the other manager answered.
+        for other in [PROBE, *(text for text in FFA_PROBE.values() if text != probe)]:
+            if not wrong_boots(normal.replace(probe.encode(), other.encode()), 1, ours, probe):
+                bad.append(f"{other!r} passes for {kind} by FF-A")
+    for inputs in (REBIND_INPUTS, POWER_CYCLE_INPUTS):
+        lines = [line for _, line in by_ffa(inputs)]
+        if any("platform" in line or "firmware:" in line for line in lines) or not any("arm_ffa" in line for line in lines):
+            bad.append("the bus of the driver by FF-A")
+    manifest = b"\xd0\x0d\xfe\xed" + IMAGE_SIZE.to_bytes(4, "big") + b"x"
+    if with_small_size(manifest) != b"\xd0\x0d\xfe\xed\0\0\x01\0x":
+        bad.append("the small manifest")
+    for wrong in (b"", manifest * 2):
+        try:
+            with_small_size(wrong)
+            bad.append("a manifest with another size")
+        except OSError:
+            pass
     bad += self_test_client()
     # The shell echoes what we type, and that must not look like an answer.
-    if any(client_lines(CLIENT.format(kind).encode()) for kind in ("verusty", "optee", "measure")):
+    if any(client_lines(CLIENT.format(kind).encode()) for kind in ("verusty", "verusty-ffa", "optee", "measure")):
         bad.append("the command of the client looks like its answer")
-    typed = [line for _, line in POWER_CYCLE_INPUTS + REBIND_INPUTS]
+    if any(client_lines(line.encode()) or KEXEC_DONE.strip() in line for _, line in kexec_inputs("verusty")):
+        bad.append("what --kexec types looks like an answer")
+    typed = [line for _, line in POWER_CYCLE_INPUTS + REBIND_INPUTS + by_ffa(POWER_CYCLE_INPUTS)]
     bad += [f"{line!r} is its own answer" for line in typed for text, _ in POWER_CYCLE_INPUTS[2:]
             if text.strip() in line and text != "login:"]
     for name in bad:

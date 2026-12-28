@@ -4,6 +4,7 @@
 //! apart from those that the race is about. The MMU is off on both, so there are no caches to care for.
 use crate::arch;
 use crate::console::println;
+use crate::ffa;
 use crate::framework::{check, TestError, TestResult};
 use crate::message::*;
 use crate::smc::{self, leaks};
@@ -34,6 +35,16 @@ pub const CALL: u64 = 2;
 pub const RESUME: u64 = 3;
 /// Use a TA, see `session::use_ta`.
 pub const USE_TA: u64 = 4;
+
+/// The FF-A call at X, whenever the word at GO has changed. The answer goes to X as well.
+const ASK: u64 = 5;
+const X: u64 = SHARED + 0x880;
+
+/// Run what JOB leads to, whenever the word at GO has changed, see `run`.
+const RUN: u64 = 6;
+const JOB: u64 = SHARED + 0x8c0;
+/// Switch itself off, see `off`.
+const OFF: u64 = 7;
 
 /// The first core counts here, and the second one says at ANSWERED which of these it has done.
 pub const GO: u64 = SHARED + 0x800;
@@ -88,13 +99,39 @@ pub extern "C" fn second_main() -> ! {
                 let go = read(GO);
                 if go != read(ANSWERED) {
                     fence(SeqCst);
-                    let w = plain_smc([RETURN_FROM_RPC, 0, 0, read(TICKET), 0, 0, 0, 0]);
+                    let w = plain_resume(read(TICKET));
                     for (n, w) in w.into_iter().enumerate() {
                         write(ANSWER + 8 * n as u64, w as u64);
                     }
                     fence(SeqCst);
                     write(ANSWERED, go);
                 }
+            }
+            ASK => {
+                let go = read(GO);
+                if go != read(ANSWERED) {
+                    fence(SeqCst);
+                    let w = ffa::plain(core::array::from_fn(|n| read(X + 8 * n as u64)));
+                    for (n, w) in w.into_iter().enumerate() {
+                        write(X + 8 * n as u64, w);
+                    }
+                    fence(SeqCst);
+                    write(ANSWERED, go);
+                }
+            }
+            RUN => {
+                let go = read(GO);
+                if go != read(ANSWERED) {
+                    fence(SeqCst);
+                    // SAFETY: `run` has put it there, and does not go on, or touch it, before the answer.
+                    unsafe { (*(read(JOB) as *mut Job))() };
+                    fence(SeqCst);
+                    write(ANSWERED, go);
+                }
+            }
+            OFF => {
+                let result = psci::cpu_off::<Smc>();
+                panic!("CPU_OFF returned {result:?}");
             }
             USE_TA => match crate::session::use_ta(rounds) {
                 true => write(USED, read(USED) + 1),
@@ -118,8 +155,86 @@ pub fn plain_smc(x: [u64; 8]) -> [u32; 4] {
     core::array::from_fn(|n| result[n] as u32)
 }
 
+/// Starts the call at OWN_MESSAGE. The answer is as by SMC.
+pub fn plain_begin() -> [u32; 4] {
+    if FFA {
+        return ffa::plain_begin();
+    }
+    let (high, low) = (OWN_MESSAGE >> 32, OWN_MESSAGE & 0xffff_ffff);
+    plain_smc([CALL_WITH_RPC_ARG, high, low, 0, 0, 0, 0, 0])
+}
+
+pub fn plain_resume(ticket: u64) -> [u32; 4] {
+    if FFA {
+        return ffa::plain_resume(ticket);
+    }
+    plain_smc([RETURN_FROM_RPC, 0, 0, ticket, 0, 0, 0, 0])
+}
+
+/// One call of FF-A from the second core.
+pub fn ask(x: ffa::Words) -> Result<ffa::Words, TestError> {
+    order(ASK)?;
+    for (n, x) in x.into_iter().enumerate() {
+        write(X + 8 * n as u64, x);
+    }
+    let go = read(GO) + 1;
+    fence(SeqCst);
+    write(GO, go);
+    let late = after(5000);
+    while read(ANSWERED) != go {
+        check!(!late(), "the second core got no answer");
+    }
+    fence(SeqCst);
+    let w = core::array::from_fn(|n| read(X + 8 * n as u64));
+    order(REST)?;
+    Ok(w)
+}
+
+type Job<'a> = &'a mut (dyn FnMut() + Send);
+
+/// Does this on the second core, while the first one only waits. So it can be any part of a test, with all that is made
+/// for one core at a time: `arch::smc`, which checks every register, the interrupts, and the lists of the tests.
+pub fn run(mut job: impl FnMut() -> TestResult + Send) -> TestResult {
+    start()?;
+    order(RUN)?;
+    let mut result = Err(TestError::Failed);
+    let mut all = || result = job();
+    let mut all: Job = &mut all;
+    write(JOB, &raw mut all as u64);
+    let go = read(GO) + 1;
+    fence(SeqCst);
+    write(GO, go);
+    let late = after(100_000);
+    while read(ANSWERED) != go {
+        // Not an error of the test: the other core would go on with what is on this stack.
+        assert!(!late(), "the second core does not get to the end");
+    }
+    fence(SeqCst);
+    order(REST)?;
+    result
+}
+
+/// Switches the second core off, whatever it has left open in the secure world. `start` brings it back.
+pub fn off() -> TestResult {
+    order(REST)?;
+    write(ORDER, ((read(ORDER) & !0xff) + 0x100) | OFF);
+    let late = after(5000);
+    loop {
+        let state = psci::affinity_info::<Smc>(1, psci::LowestAffinityLevel::All);
+        if state == Ok(psci::AffinityState::Off) {
+            break;
+        }
+        check!(!late(), "the second core does not go off: {state:?}");
+    }
+    STARTED.store(false, SeqCst);
+    Ok(())
+}
+
 /// Calls that never wait in OP-TEE either. Returns the number of wrong answers.
 fn calls_of_second_core(round: u64) -> u64 {
+    if FFA {
+        return ffa::calls_of_second_core(round);
+    }
     // Through the crate, since `arch::smc` is for one core.
     let smc = |fid: u64, a1: u64| {
         let mut args = [0; 17];
@@ -172,15 +287,27 @@ pub fn order(what: u64) -> TestResult {
     Ok(())
 }
 
+/// Only the first core looks at this.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// After a test that failed in the middle of a race, so that the next ones can still tell something.
+pub fn stop() {
+    if STARTED.load(SeqCst) {
+        let _ = order(REST);
+    }
+}
+
 /// Starts the second core, if it does not run yet.
 pub fn start() -> TestResult {
-    // Only the first core looks at this.
-    static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.load(SeqCst) {
         return order(REST);
     }
+    // Also the last order, which may be to go off.
     for n in 0..2 * PAGE / 8 {
         write(SHARED + 8 * n, 0);
+    }
+    if FFA {
+        ffa::share_own_message(OWN_MESSAGE);
     }
     fence(SeqCst);
     let result = psci::cpu_on::<Smc>(1, arch::second_entry as *const () as u64, 0);

@@ -3,6 +3,8 @@
 # escapes, for the host and for the target. Then the tests of the compiled code on the host.
 # Usage: verify.sh [CRATE...]. Without names all of them, and only this counts as a full check. With one name it is
 # short enough for a machine that others use too. `core` brings the proofs of vstd with it.
+# Two jobs run at the same time, each with a folder for its builds, and together they need up to 4 GB of memory. With
+# VERIFY_JOBS=1 they run one after the other, for about 3 GB.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/env.sh
@@ -13,13 +15,13 @@ target=aarch64-unknown-none-softfloat
 
 # The verified crates, each after those that it uses. For each how many items Verus has to verify, and how many tests
 # have to pass. Raise the numbers as the crates grow. Fewer means that something was left out.
-known=(core space calls adapter)
-declare -A min_verified=([core]=172 [space]=141 [calls]=174 [adapter]=311)
-declare -A min_tests=([core]=5 [space]=9 [calls]=4 [adapter]=33)
+known=(core space calls adapter manager)
+declare -A min_verified=([core]=174 [space]=141 [calls]=174 [adapter]=415 [manager]=172)
+declare -A min_tests=([core]=5 [space]=9 [calls]=4 [adapter]=36 [manager]=24)
 # The documents that list theorems, how many these are at least, and the crates where they are.
-documents=(docs/THREADS.md docs/TA.md docs/ADAPTER.md)
-declare -A min_theorems=([docs/THREADS.md]=40 [docs/TA.md]=25 [docs/ADAPTER.md]=41)
-declare -A proven_in=([docs/THREADS.md]="core" [docs/TA.md]="space calls adapter" [docs/ADAPTER.md]="adapter")
+documents=(docs/THREADS.md docs/TA.md docs/ADAPTER.md docs/FFA.md)
+declare -A min_theorems=([docs/THREADS.md]=40 [docs/TA.md]=25 [docs/ADAPTER.md]=42 [docs/FFA.md]=17)
+declare -A proven_in=([docs/THREADS.md]="core" [docs/TA.md]="space calls adapter" [docs/ADAPTER.md]="adapter" [docs/FFA.md]="adapter manager")
 
 crates=("$@")
 [ $# -gt 0 ] || crates=("${known[@]}")
@@ -64,10 +66,10 @@ scan() {
     fi
 
     # A trait function without a body is believed: its contract is an axiom until something implements it. So there are
-    # only these three traits, none contains a lemma, and example.rs of the same crate has to meet the contract.
+    # only these four traits, none contains a lemma, and example.rs of the same crate has to meet the contract.
     if ! awk '
     /^[[:space:]]*\/\// { next }
-    /(^|[^a-z_])trait[[:space:]]/ { if ($0 !~ /^pub trait (Glue|Hardware|PageList) \{$/) { print FILENAME ":" FNR ": " $0; bad = 1 } inside = 1 }
+    /(^|[^a-z_])trait[[:space:]]/ { if ($0 !~ /^pub trait (Glue|Hardware|PageList|Manager) \{$/) { print FILENAME ":" FNR ": " $0; bad = 1 } inside = 1 }
     inside && /(^|[^a-z_])(proof|axiom|broadcast)([^a-z_]|$)/ { print FILENAME ":" FNR ": " $0; bad = 1 }
     /^\}/ { inside = 0 }
     END { exit bad }' "$src"/*.rs; then
@@ -106,11 +108,12 @@ theorems() {
 }
 
 # $1: what this run is; $2: the crate that it must verify; the rest: the command.
-# `touch`, since a cached build verifies nothing.
+# `cargo clean`, since a cached build verifies nothing.
 run() {
     local name=$1 crate=$2 out count
     shift 2
-    touch "crates/$crate/src/lib.rs"
+    cargo clean --quiet --package="verusty-$crate" --locked
+    cargo clean --quiet --package="verusty-$crate" --locked --target "$target"
     out=$("$@" 2>&1) || { echo "$out"; echo "FAIL: $name: $crate"; exit 1; }
     # The last result is that of the crate. Before it may come that of vstd.
     count=$(sed -nE 's/^verification results:: ([0-9]+) verified, 0 errors.*/\1/p' <<<"$out" | tail -n 1)
@@ -134,31 +137,56 @@ for doc in "${documents[@]}"; do
     fi
 done
 
-for crate in "${crates[@]}"; do
-    if [ "$crate" = core ]; then
-        # Here only vstd counts, on which all crates rest. The next run is stricter for the crate itself. Cargo keeps
-        # the result for vstd, so it is verified once in each target folder.
-        run "verify, with vstd" core cargo verus verify --package=verusty-core --locked
-    fi
-    # The ban cannot be applied to vstd, so `focus` leaves vstd out.
-    run "verify --no-cheating" "$crate" cargo verus focus "--package=verusty-$crate" --locked -- --no-cheating
-    # The kernel is built for this target, and usize or a condition could differ.
-    run "verify --no-cheating, $target" "$crate" cargo verus focus "--package=verusty-$crate" --locked --target "$target" -- --no-cheating
-done
-
-for profile in "" --release; do
-    for crate in "${crates[@]}"; do
-        # shellcheck disable=SC2086
-        out=$(cargo test -p "verusty-$crate" --locked $profile 2>&1) || { echo "$out"; echo "FAIL: tests of $crate $profile"; exit 1; }
-        passed=$(sed -nE 's/^test result: ok\. ([0-9]+) passed.*/\1/p' <<<"$out" | awk '{ n += $1 } END { print n + 0 }')
-        if [ "$passed" -lt "${min_tests[$crate]}" ]; then
-            echo "$out"
-            echo "FAIL: only $passed tests of $crate ${profile:-(debug)} passed, not ${min_tests[$crate]}"
-            exit 1
+# The rest: crates. Proofs, and then the tests.
+check() {
+    local crate profile out passed
+    for crate in "$@"; do
+        if [ "$crate" = core ]; then
+            # Here only vstd counts, on which all crates rest. The next run is stricter for the crate itself. Cargo keeps
+            # the result for vstd, so it is verified once in each target folder.
+            run "verify, with vstd" core cargo verus verify --package=verusty-core --locked
         fi
-        echo "tests of $crate ${profile:-(debug)}: $(grep 'test result' <<<"$out" | grep -oE '[0-9]+ passed; [0-9]+ failed' | grep -v '^0 passed; 0' | paste -sd, | sed 's/,/, /g')"
+        # The ban cannot be applied to vstd, so `focus` leaves vstd out.
+        run "verify --no-cheating" "$crate" cargo verus focus "--package=verusty-$crate" --locked -- --no-cheating
+        # The kernel is built for this target, and usize or a condition could differ.
+        run "verify --no-cheating, $target" "$crate" cargo verus focus "--package=verusty-$crate" --locked --target "$target" -- --no-cheating
     done
+    for profile in "" --release; do
+        for crate in "$@"; do
+            # shellcheck disable=SC2086
+            out=$(cargo test -p "verusty-$crate" --locked $profile 2>&1) || { echo "$out"; echo "FAIL: tests of $crate $profile"; exit 1; }
+            passed=$(sed -nE 's/^test result: ok\. ([0-9]+) passed.*/\1/p' <<<"$out" | awk '{ n += $1 } END { print n + 0 }')
+            if [ "$passed" -lt "${min_tests[$crate]}" ]; then
+                echo "$out"
+                echo "FAIL: only $passed tests of $crate ${profile:-(debug)} passed, not ${min_tests[$crate]}"
+                exit 1
+            fi
+            echo "tests of $crate ${profile:-(debug)}: $(grep 'test result' <<<"$out" | grep -oE '[0-9]+ passed; [0-9]+ failed' | grep -v '^0 passed; 0' | paste -sd, | sed 's/,/, /g')"
+        done
+    done
+}
+
+# About the same work for each job.
+one=()
+two=()
+for crate in "${crates[@]}"; do
+    case $crate in core | space | calls) one+=("$crate") ;; *) two+=("$crate") ;; esac
 done
+pids=()
+if [ ${#one[@]} -gt 0 ]; then
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR/one" check "${one[@]}" &
+    pids+=($!)
+    # A failure shows again below.
+    [ "${VERIFY_JOBS:-2}" != 1 ] || wait $! || true
+fi
+if [ ${#two[@]} -gt 0 ]; then
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR/two" check "${two[@]}" &
+    pids+=($!)
+fi
+# Each job says itself what failed.
+bad=0
+for pid in "${pids[@]}"; do wait "$pid" || bad=1; done
+[ $bad = 0 ] || exit 1
 if [ "${crates[*]}" = "${known[*]}" ]; then
     echo "ALL PROOFS CHECKED"
 else

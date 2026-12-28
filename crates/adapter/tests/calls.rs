@@ -44,6 +44,7 @@ fn starts_once_and_only_with_a_page() {
         let mut m = Machine::off();
         let map = RamMap::new(SECURE);
         assert!(!m.adapter.start_all(
+            false,
             map,
             LEAF_AT,
             BUILT_IN,
@@ -307,10 +308,10 @@ fn a_cookie_in_use_gets_the_new_memory() {
     let mut m = Machine::new();
     m.lay_list(&[1], 256);
     for cookie in 1..=256 {
-        // 224 larger ones take all that these can have, 32 single pages the rest of the entries.
+        // 216 larger ones take all that these can have, 40 single pages the rest of the entries.
         let pages = match cookie {
-            1..=223 => 73,
-            224 => 105,
+            1..=215 => 76,
+            216 => 44,
             _ => 1,
         };
         assert_eq!(m.register(cookie, page(1), pages * PAGE), TEE_SUCCESS);
@@ -411,7 +412,7 @@ fn pages_run_out_and_come_back() {
     }
     assert_eq!(m.register(65, page(1), 2 * PAGE), TEE_ERROR_OUT_OF_MEMORY);
     // These are kept for single pages.
-    for cookie in 101..=132 {
+    for cookie in 101..=140 {
         assert_eq!(m.register(cookie, page(1), PAGE), TEE_SUCCESS);
     }
     assert_eq!(m.register(65, page(1), PAGE), TEE_ERROR_OUT_OF_MEMORY);
@@ -419,32 +420,32 @@ fn pages_run_out_and_come_back() {
     // The hole has only 256 pages.
     assert_eq!(m.register(65, page(1), size + 1), TEE_ERROR_OUT_OF_MEMORY);
     assert_eq!(m.register(65, page(1), size), TEE_SUCCESS);
-    for cookie in (1..=65).filter(|c| *c != 9).chain(101..=132) {
+    for cookie in (1..=65).filter(|c| *c != 9).chain(101..=140) {
         assert_eq!(m.unregister(cookie), TEE_SUCCESS);
     }
 }
 
-/// Clients with larger buffers never take the last 32 entries, in which Linux's driver can register its messages.
+/// Clients with larger buffers never take the last 40 entries, in which Linux's driver can register its messages.
 #[test]
 fn entries_run_out_and_come_back() {
     let mut m = Machine::new();
     m.lay_list(&[1], 2);
     let long = PAGE + 1;
-    for cookie in 1..=224 {
+    for cookie in 1..=216 {
         assert_eq!(m.register(cookie, page(1), long), TEE_SUCCESS);
     }
-    assert_eq!(m.register(225, page(1), long), TEE_ERROR_OUT_OF_MEMORY);
-    for cookie in 225..=256 {
+    assert_eq!(m.register(217, page(1), long), TEE_ERROR_OUT_OF_MEMORY);
+    for cookie in 217..=256 {
         assert_eq!(m.register(cookie, page(1), PAGE), TEE_SUCCESS);
     }
     assert_eq!(m.register(257, page(1), PAGE), TEE_ERROR_OUT_OF_MEMORY);
     // The entry of a single page is for one of these again, and that of a larger one for both.
-    assert_eq!(m.unregister(225), TEE_SUCCESS);
+    assert_eq!(m.unregister(217), TEE_SUCCESS);
     assert_eq!(m.register(257, page(1), long), TEE_ERROR_OUT_OF_MEMORY);
     assert_eq!(m.register(257, page(1), PAGE), TEE_SUCCESS);
-    assert_eq!(m.unregister(224), TEE_SUCCESS);
-    assert_eq!(m.register(224, page(1), long), TEE_SUCCESS);
-    for cookie in (1..=257).filter(|c| *c != 225) {
+    assert_eq!(m.unregister(216), TEE_SUCCESS);
+    assert_eq!(m.register(216, page(1), long), TEE_SUCCESS);
+    for cookie in (1..=257).filter(|c| *c != 217) {
         assert_eq!(m.unregister(cookie), TEE_SUCCESS);
     }
 }

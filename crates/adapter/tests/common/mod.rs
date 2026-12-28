@@ -175,8 +175,14 @@ pub fn ram() -> RamMap {
 }
 
 pub fn start(adapter: &mut Adapter, leaf_at: u64, pool: &mut Pool) -> bool {
+    start_for(false, adapter, leaf_at, pool)
+}
+
+/// By FF-A or by SMC.
+pub fn start_for(ffa: bool, adapter: &mut Adapter, leaf_at: u64, pool: &mut Pool) -> bool {
     let image = (IMAGE, IMAGE + 16 * 4096);
     adapter.start_all(
+        ffa,
         ram(),
         leaf_at,
         BUILT_IN,

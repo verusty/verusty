@@ -96,6 +96,7 @@ spec fn set_up(s: State, a: int, i: int, k: int, m: int) -> bool {
 
 /// Seven events set the scene: enter, make and publish an instance, a session and a registration.
 #[verifier::rlimit(20)]
+#[verifier::spinoff_prover]
 proof fn setting_up(s0: State) -> (r: (Execution, int, int, int, int))
     requires
         roomy(s0),
@@ -174,6 +175,7 @@ pub open spec fn load() -> Reason {
 /// thread. The call goes on, on another core, and leaves the memory. Then it is released, and its old
 /// handle is worth nothing.
 #[verifier::rlimit(30)]
+#[verifier::spinoff_prover]
 pub proof fn run_close_while_suspended(s0: State) -> (x: Execution)
     requires
         roomy(s0),
@@ -375,6 +377,7 @@ spec fn waits_at_dead_ta(s: State, a: int, b: int, i: int, k: int, m: int) -> bo
 
 /// The first 18 events of `run_crash_while_another_waits`.
 #[verifier::rlimit(40)]
+#[verifier::spinoff_prover]
 proof fn crash_while_another_waits(s0: State) -> (r: (Execution, int, int, int, int, int))
     requires
         roomy(s0),
@@ -492,9 +495,26 @@ spec fn dead_ta_is_gone(s: State, a: int, b: int, i: int, k: int, m: int) -> boo
     &&& forall|o: int| #[trigger] s.holds(b, o) ==> o == k
 }
 
+/// No session leads to a TA that is not alive.
+proof fn dead_has_no_child(s: State, i: int)
+    requires
+        inv(s),
+        s.is_obj(i),
+        s.objs[i].phase != Phase::Live,
+    ensures
+        !s.has_child(i),
+{
+    assert forall|j: int| !#[trigger] s.is_child(j, i) by {
+        if s.is_child(j, i) {
+            parent_is_live(s, j);
+        }
+    }
+}
+
 /// The first 22 events of `run_crash_while_another_waits`: thread B, now on core 0, has cleared away the
 /// TA that crashed.
 #[verifier::rlimit(20)]
+#[verifier::spinoff_prover]
 proof fn dead_ta_is_cleared(s0: State) -> (r: (Execution, int, int, int, int, int))
     requires
         roomy(s0),
@@ -543,10 +563,7 @@ proof fn dead_ta_is_cleared(s0: State) -> (r: (Execution, int, int, int, int, in
     assert(said(x20) == Out::Refused(Refusal::Ended));
     let x21 = go(x20, Event::Unpin { core: 0, obj: ui });
     let s21 = now(x21);
-    assert(!s19.has_child(i)) by {
-        reveal(parents_live);
-        assert(forall|j: int| #[trigger] s19.is_child(j, i) ==> s19.objs[j].parent == Some(ui));
-    }
+    dead_has_no_child(s19, i);
     assert(said(x21) == Out::Last { inside: false });
     same_holders(s19, s21);
     assert(only(s21, b, i));
@@ -567,6 +584,7 @@ proof fn dead_ta_is_cleared(s0: State) -> (r: (Execution, int, int, int, int, in
 /// the last user, clears it away without entering it. The session stays, as an answer to its client,
 /// until the client closes it.
 #[verifier::rlimit(20)]
+#[verifier::spinoff_prover]
 pub proof fn run_crash_while_another_waits(s0: State) -> (x: Execution)
     requires
         roomy(s0),

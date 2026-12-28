@@ -31,6 +31,9 @@ typedef struct {
 	uint64_t imp[8];
 } TEEC_SharedMemory;
 
+/* What libteec has allocated because it could not register the buffer itself, else 0. It is behind an int and a size_t. */
+#define SHADOW_BUFFER(m) ((m)->imp[2])
+
 typedef union {
 	struct {
 		void *buffer;

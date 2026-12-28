@@ -10,6 +10,8 @@ license.workspace = true
 expect-stage1 = []
 # Expect Verusty at stage 2: the same, and the test TA.
 expect-stage2 = []
+# BL32 is the manager of FF-A, below a TF-A that hands on only calls of FF-A. For stage 2 or OP-TEE.
+ffa = []
 
 [dependencies]
 aarch64-rt = { workspace = true, features = ["el1", "exceptions"] }

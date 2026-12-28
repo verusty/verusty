@@ -8,6 +8,7 @@
 //! a while. So there, too, a call waits until another one is done, and is woken by it.
 use crate::arch;
 use crate::console::println;
+use crate::ffa;
 use crate::framework::{check, TestError, TestResult};
 use crate::hostile::{unknown_uuid, NOT_NORMAL};
 use crate::message::*;
@@ -15,7 +16,7 @@ use crate::second_core::{self, *};
 use crate::smc::{self, call, leaks, Answer};
 use crate::tests::*;
 use core::fmt::Display;
-use core::sync::atomic::{compiler_fence, fence, Ordering::SeqCst};
+use core::sync::atomic::{fence, Ordering::SeqCst};
 
 /// The TA of OP-TEE, d96a5b40-c3e5-21e3-8794-1002a5d5c61b.
 const INVOKE_TESTS: [u8; 16] = [
@@ -54,8 +55,15 @@ const ASIDE: u64 = PLACES - 1;
 
 const COOKIE: u64 = 0x5e55_1000_0000_0001;
 const COOKIES: [u64; 3] = [COOKIE, COOKIE + 1, COOKIE + 2];
-/// Never registered.
+/// Never registered. By FF-A this is no handle that somebody could have, as the page in it is no normal memory.
 const NO_COOKIE: u64 = 0x5e55_1000_0000_00ff;
+/// The handle of NULL by FF-A.
+const NO_MEMORY: u64 = u64::MAX;
+const NULL: [u64; 4] = if FFA {
+    [ATTR_RMEM_IN, 0, 0, NO_MEMORY]
+} else {
+    [ATTR_TMEM_IN, 0, 0, 0]
+};
 
 // ---- Waiting and waking. The two cores share these words.
 
@@ -167,10 +175,7 @@ impl Call {
     /// The same with these in x1 to x7. x3 is the ticket.
     fn resume_with(&mut self, mut x: [u64; 7]) -> TestResult {
         x[2] = x[2] << 32 | self.ticket as u64;
-        compiler_fence(SeqCst);
-        let answer = call(RETURN_FROM_RPC, &x);
-        compiler_fence(SeqCst);
-        self.take(answer)
+        self.take(resume(&x))
     }
 
     fn copy(&self) {
@@ -433,6 +438,9 @@ fn start_stopped(place: u64, m: &Message) -> Result<Call, TestError> {
 }
 
 fn register(cookie: u64, offset: u64, size: u64, pages: impl Iterator<Item = u64>) -> TestResult {
+    if FFA {
+        return ffa::register(cookie, offset, size, pages);
+    }
     put_list(LISTS, pages);
     expect(
         &"register",
@@ -657,8 +665,47 @@ pub fn interrupted_call() -> TestResult {
     all_is_well()
 }
 
+/// The same on the second core: Linux gets its registers back there as well, and the TA has the right ones.
+pub fn interrupted_call_on_the_second_core() -> TestResult {
+    second_core::run(interrupted_call)?;
+    all_is_well()
+}
+
+/// A core goes off after an interrupt has stopped a call there. The call stays open with all that it uses, and can end on
+/// any other core. Then the first one comes back, and runs a TA again.
+pub fn core_off_during_a_call() -> TestResult {
+    let session = open()?;
+    let page = page_of(0);
+    register(COOKIE, 0, PAGE, pages(page, 1))?;
+    long_message(session, LONGEST).put(page);
+    let mut call = Err(TestError::Failed);
+    second_core::run(|| {
+        arch::interrupt_after(Some(300));
+        call = Call::send(Way::Registered(COOKIE, 0), 0);
+        arch::interrupt_after(None);
+        Ok(())
+    })?;
+    let mut call = call?;
+    call.expect(&"a long call", Step::Interrupted)?;
+    second_core::off()?;
+    if FFA {
+        let w = ffa::take_back(COOKIE);
+        check!(w == ffa::failed(ffa::DENIED), "memory of a call: {w:x?}");
+    } else if VERUSTY {
+        let m = Message::unregister(COOKIE);
+        expect(&"memory of a call", &m, Done(BUSY))?;
+    }
+    call.resume()?;
+    call.finish()?;
+    long_is_right(&call)?;
+    unregister(COOKIE)?;
+    second_core::run(|| add(session))?;
+    close(session)?;
+    all_is_well()
+}
+
 fn expect_no_ticket(ticket: u64) -> TestResult {
-    let w0 = call(RETURN_FROM_RPC, &[0, 0, ticket, 0, 0, 0, 0]).w(0);
+    let w0 = resume(&[0, 0, ticket, 0, 0, 0, 0]).w(0);
     check!(w0 == ERESUME, "resumed with ticket {ticket:#x}: {w0:#x}");
     Ok(())
 }
@@ -861,8 +908,13 @@ pub fn close_during_a_call() -> TestResult {
 /// One call is in the TA, and all other threads wait for it. More calls are refused, and then all end.
 pub fn all_threads_suspended() -> TestResult {
     const MOST: usize = 16;
-    let threads = call(GET_THREAD_COUNT, &[]).w(1) as usize;
+    // By FF-A nobody says how many there are. The first call without a thread shows it.
+    let mut threads = MOST;
+    if !FFA {
+        threads = call(GET_THREAD_COUNT, &[]).w(1) as usize;
+    }
     check!((2..=MOST).contains(&threads), "{threads} threads");
+    let full = Step::Ended(Refused(ETHREAD_LIMIT));
     let session = open()?;
     let mut calls: [Call; MOST] = core::array::from_fn(|n| Call {
         place: n as u64,
@@ -870,15 +922,22 @@ pub fn all_threads_suspended() -> TestResult {
         step: Step::Ended(Done(SUCCESS)),
         ticket: 0,
     });
-    let calls = &mut calls[..threads];
     calls[0] = start_long(0, session)?;
     for n in 1..threads {
         calls[n] = Call::start(n as u64, &long_message(session, LONG))?;
+        if FFA && calls[n].step == full {
+            threads = n;
+            break;
+        }
         let key = calls[n].expect_waits(&"one of many calls")?;
         let same = |c: &Call| c.step == Step::Waits(key);
         check!(!calls[..n].iter().any(same), "two calls wait for {key}");
     }
-    let full = Step::Ended(Refused(ETHREAD_LIMIT));
+    check!(
+        threads == 8 || !VERUSTY && threads >= 2,
+        "{threads} threads"
+    );
+    let calls = &mut calls[..threads];
     for (name, m) in [
         ("open", Message::open(TA)),
         ("use", add_message(session, 1, 1)),
@@ -892,8 +951,12 @@ pub fn all_threads_suspended() -> TestResult {
             got.expect(&format_args!("{name} without a free thread"), full)?;
         }
     }
-    let uid = call(CALLS_UID, &[]).w(0);
-    check!(uid == 0x384f_b3e0, "a fast call fails: {uid:#x}");
+    if FFA {
+        ffa::fast_calls()?;
+    } else {
+        let uid = call(CALLS_UID, &[]).w(0);
+        check!(uid == 0x384f_b3e0, "a fast call fails: {uid:#x}");
+    }
     finish_all(calls)?;
     for call in calls.iter() {
         long_is_right(call)?;
@@ -923,7 +986,7 @@ pub fn race_for_a_ticket() -> TestResult {
         for _ in 0..wait {
             core::hint::spin_loop();
         }
-        let a = call(RETURN_FROM_RPC, &[0, 0, first.ticket as u64, 0, 0, 0, 0]);
+        let a = resume(&[0, 0, first.ticket as u64, 0, 0, 0, 0]);
         if !early {
             write(GO, go);
         }
@@ -973,16 +1036,7 @@ pub fn use_ta(round: u64) -> bool {
     let run = |m: &Message| {
         m.put_only(OWN_MESSAGE);
         let second = OWN_MESSAGE + message_size(m.num_params as u64);
-        let mut w = plain_smc([
-            CALL_WITH_RPC_ARG,
-            OWN_MESSAGE >> 32,
-            OWN_MESSAGE & 0xffff_ffff,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
+        let mut w = plain_begin();
         let late = after(10000);
         while !late() {
             match w[0] {
@@ -998,7 +1052,7 @@ pub fn use_ta(round: u64) -> bool {
                 }
                 code => return Refused(code),
             }
-            w = plain_smc([RETURN_FROM_RPC, 0, 0, w[3] as u64, 0, 0, 0, 0]);
+            w = plain_resume(w[3] as u64);
         }
         Refused(UNKNOWN)
     };
@@ -1141,7 +1195,7 @@ fn dead_session() -> Result<u32, TestError> {
 fn crash_message(session: u32) -> Message {
     let params = [
         [ATTR_VALUE_IN, CRASH, 0, 0],
-        [ATTR_TMEM_IN, 0, 0, 0],
+        NULL,
         [ATTR_VALUE_OUT, 1, 2, 3],
     ];
     Message::invoke(session, HOSTILE, &params)
@@ -1153,7 +1207,7 @@ pub fn text_of_a_ta() -> TestResult {
     let session = open()?;
     let params = [
         [ATTR_VALUE_IN, FALSE_PANIC, 0, 0],
-        [ATTR_TMEM_IN, 0, 0, 0],
+        NULL,
         [ATTR_VALUE_OUT, 1, 2, 3],
     ];
     let call = run(Way::RpcArg, &Message::invoke(session, HOSTILE, &params))?;
@@ -1194,15 +1248,36 @@ fn is_for_a_ta(number: u64) -> bool {
 /// above, and all others end it. Among those are the counters, although we allow them to our own user space, cache
 /// maintenance, and the channel to a debugger.
 pub fn system_instructions() -> TestResult {
-    let mut session = open()?;
-    let (mut allowed, mut tried) = (0, 0);
     // Each one that ends the TA takes a debug build of the kernel 5 ms. Every seventh still has every value of each field.
     let step = if cfg!(debug_assertions) { 7 } else { 1 };
-    for number in (0..1u64 << 14).step_by(step) {
+    try_instructions((0..1u64 << 14).step_by(step))
+}
+
+/// What a TA can use is a matter of registers that each core has for itself. So the second one gets the same test, with
+/// fewer numbers. Among them has to be all that these registers decide: the counters and timers, CTR_EL0, the channel to a
+/// debugger, the performance counters, and what the TA may read of the kernel.
+pub fn system_instructions_on_the_second_core() -> TestResult {
+    const READ: u64 = 1 << 13;
+    const REGISTER: u64 = 3 << 11;
+    // op0 is 2: MDCCSR_EL0 and DBGDTR_EL0.
+    let debugger = [1 << 3, 4 << 3].map(|n| READ | 2 << 11 | n);
+    let own = [READ | REGISTER | 1, READ | REGISTER | 13 << 7 | 3];
+    // All with CRn 9 and 14.
+    let timers = (0..1 << 7).flat_map(|n| [9 << 7, 14 << 7].map(|crn| READ | REGISTER | crn | n));
+    let others = (0..1u64 << 14).step_by(if cfg!(debug_assertions) { 211 } else { 31 });
+    let all = debugger.into_iter().chain(own).chain(timers).chain(others);
+    second_core::run(|| try_instructions(all.clone()))?;
+    all_is_well()
+}
+
+fn try_instructions(numbers: impl Iterator<Item = u64>) -> TestResult {
+    let mut session = open()?;
+    let (mut allowed, mut tried) = (0, 0);
+    for number in numbers {
         tried += 1;
         let params = [
             [ATTR_VALUE_IN, SYSTEM, number, 0],
-            [ATTR_TMEM_IN, 0, 0, 0],
+            NULL,
             [ATTR_VALUE_OUT, 1, 2, 3],
         ];
         let call = run(Way::RpcArg, &Message::invoke(session, HOSTILE, &params))?;
@@ -1231,15 +1306,14 @@ pub fn system_instructions() -> TestResult {
 /// comes before the session.
 pub fn bad_parameters_for_a_ta() -> TestResult {
     let session = open()?;
-    register(COOKIE, 0x100, 2 * PAGE, pages(DATA, 3))?;
-    put_list(LISTS, pages(BIG, 600));
-    expect(
-        &"600 pages",
-        &Message::register(LISTS, 600 * PAGE, COOKIES[1]),
-        Done(SUCCESS),
-    )?;
+    // By FF-A only whole pages count.
+    let offset = if FFA { 0 } else { 0x100 };
+    register(COOKIE, offset, 2 * PAGE, pages(DATA, 3))?;
+    register(COOKIES[1], 0, 600 * PAGE, pages(BIG, 600))?;
     let (good, bad) = (Said(SUCCESS), Done(BAD_PARAMETERS));
     let (outside, large) = (Done(SECURITY), Done(OUT_OF_MEMORY));
+    // By FF-A Linux's driver names only what it has shared, so memory that we do not know is a matter of room.
+    let (unknown, null) = if FFA { (large, bad) } else { (bad, good) };
     const TWO_MB: u64 = 512 * PAGE;
     let memory = |offset, size, cookie| [ATTR_RMEM_IN, offset, size, cookie];
     let cases = [
@@ -1256,19 +1330,20 @@ pub fn bad_parameters_for_a_ta() -> TestResult {
         (memory(u64::MAX, u64::MAX, COOKIE), outside),
         (memory(1 << 63, 1 << 63, COOKIE), outside),
         (memory(u64::MAX - 0xff, 0x100, COOKIE), outside),
-        (memory(0, PAGE, NO_COOKIE), bad),
-        (memory(0, 0, NO_COOKIE), bad),
-        (memory(0, PAGE, 0), bad),
-        (memory(0, PAGE, COOKIE | 1 << 63), bad),
+        (memory(0, PAGE, NO_COOKIE), unknown),
+        (memory(0, 0, NO_COOKIE), unknown),
+        (memory(0, PAGE, 0), unknown),
+        (memory(0, PAGE, COOKIE | 1 << 63), unknown),
         (memory(0, TWO_MB, COOKIES[1]), good),
         (memory(0, TWO_MB + 1, COOKIES[1]), large),
         (memory(1, TWO_MB, COOKIES[1]), large),
         (memory(PAGE - 1, TWO_MB - PAGE + 1, COOKIES[1]), good),
         (memory(PAGE - 1, TWO_MB - PAGE + 2, COOKIES[1]), large),
         (memory(0, 600 * PAGE, COOKIES[1]), large),
-        // By address: NULL, whatever its size is, and nothing else.
-        ([ATTR_TMEM_IN, 0, 0, 0], good),
-        ([ATTR_TMEM_IN, 0, u64::MAX, COOKIE], good),
+        (NULL, good),
+        // By address: NULL, whatever its size is, and nothing else. By FF-A nothing.
+        ([ATTR_TMEM_IN, 0, 0, 0], null),
+        ([ATTR_TMEM_IN, 0, u64::MAX, COOKIE], null),
         ([ATTR_TMEM_IN, DATA, PAGE, 0], bad),
         ([ATTR_TMEM_IN, SECURE, PAGE, 0], bad),
         ([ATTR_TMEM_IN | 0x200, LISTS, PAGE, COOKIE], bad),
@@ -1288,11 +1363,9 @@ pub fn bad_parameters_for_a_ta() -> TestResult {
             expect(&name, &Message::invoke(session, DESCRIBE, &params), want)?;
         }
         // Without a session, only what is wrong with the memory itself is said before.
-        let want = if want == good || want == large {
-            bad
-        } else {
-            want
-        };
+        let known = [COOKIE, COOKIES[1]].contains(&param[3]);
+        let too_large = want == large && known;
+        let want = if want == good || too_large { bad } else { want };
         expect(
             &name,
             &Message::invoke(session ^ 0x400, DESCRIBE, &[param]),
@@ -1301,10 +1374,10 @@ pub fn bad_parameters_for_a_ta() -> TestResult {
         // The same when a TA is opened. An unknown one comes after the parameters.
         let mut m = Message::open(unknown_uuid(2));
         (m.num_params, m.params[2]) = (3, param);
-        let want = match want {
-            _ if n < 13 && cases[n].1 == good => Done(ITEM_NOT_FOUND),
-            _ if cases[n].1 == good || cases[n].1 == large => Done(ITEM_NOT_FOUND),
-            other => other,
+        let want = if cases[n].1 == good || too_large {
+            Done(ITEM_NOT_FOUND)
+        } else {
+            want
         };
         expect(&name, &m, want)?;
     }
@@ -1329,7 +1402,7 @@ pub fn bad_parameters_for_a_ta() -> TestResult {
             FINE,
         ],
     );
-    expect(&"the other way round", &m, bad)?;
+    expect(&"the other way round", &m, unknown)?;
     let mut m = Message::invoke(session, DESCRIBE, &[FINE; 5]);
     expect(&"five parameters", &m, bad)?;
     m = Message::close(session);
@@ -1382,9 +1455,12 @@ pub fn used_tickets() -> TestResult {
 pub fn memory_in_use() -> TestResult {
     let session = open()?;
     let [data, message, free] = COOKIES;
-    register(data, 0, PAGE, pages(DATA, 1))?;
+    // By FF-A two ranges, since the handle of one says all and stays good.
+    let of_data = |at| pages(at, 3).step_by(if FFA { 2 } else { 3 });
+    let size = if FFA { 2 * PAGE } else { PAGE };
+    register(data, 0, size, of_data(DATA))?;
     register(message, 0, PAGE, pages(page_of(0), 1))?;
-    register(free, 0, PAGE, pages(DATA + PAGE, 1))?;
+    register(free, 0, size, of_data(DATA + PAGE))?;
     write(DATA, 0x1234);
     let invert = Message::invoke(session, INVERT_IN_PLACE, &[[ATTR_RMEM_INOUT, 0, 8, data]]);
     invert.put(page_of(0));
@@ -1398,6 +1474,18 @@ pub fn memory_in_use() -> TestResult {
 
     let busy = Done(BUSY);
     let try_all = |want_data: Got, want_message: Got| {
+        if FFA {
+            for (cookie, want) in [(data, want_data), (message, want_message)] {
+                let want = if want == busy {
+                    ffa::failed(ffa::DENIED)
+                } else {
+                    ffa::done()
+                };
+                let w = ffa::take_back(cookie);
+                check!(w == want, "take {cookie:#x} back: {w:x?}");
+            }
+            return Ok(());
+        }
         put_list(LISTS, pages(DATA + 2 * PAGE, 1));
         for (cookie, want) in [(data, want_data), (message, want_message)] {
             for _ in 0..2 {
@@ -1415,12 +1503,19 @@ pub fn memory_in_use() -> TestResult {
     };
     try_all(busy, busy)?;
     // Others may still use it, and what nobody uses can go.
-    unregister(free)?;
-    expect(
-        &"unknown memory",
-        &Message::unregister(free),
-        Done(BAD_PARAMETERS),
-    )?;
+    if FFA {
+        let known = ffa::handle(free);
+        unregister(free)?;
+        let w = ffa::reclaim(known);
+        check!(w == ffa::failed(ffa::INVALID), "unknown memory: {w:x?}");
+    } else {
+        unregister(free)?;
+        expect(
+            &"unknown memory",
+            &Message::unregister(free),
+            Done(BAD_PARAMETERS),
+        )?;
+    }
     first.resume()?;
     let Step::Wakes(key) = first.step else {
         println!("nwtest: note the first call {}", first.step);
@@ -1432,13 +1527,19 @@ pub fn memory_in_use() -> TestResult {
     first.expect(&"the first call", Step::Ended(Said(SUCCESS)))?;
     check!(read(DATA) == !0x1234, "the TA wrote {:#x}", read(DATA));
     // The second one has not begun, but it named the memory.
-    expect(&"unregister", &Message::unregister(data), busy)?;
+    if FFA {
+        let w = ffa::take_back(data);
+        check!(w == ffa::failed(ffa::DENIED), "take {data:#x} back: {w:x?}");
+    } else {
+        expect(&"unregister", &Message::unregister(data), busy)?;
+    }
     wake(key);
     waiter.finish()?;
     waiter.expect(&"the second call", Step::Ended(Said(SUCCESS)))?;
     check!(read(DATA) == 0x1234, "the TA wrote {:#x}", read(DATA));
     try_all(Done(SUCCESS), Done(SUCCESS))?;
-    expect(&"use of memory that is gone", &invert, Done(BAD_PARAMETERS))?;
+    let gone = Done(if FFA { OUT_OF_MEMORY } else { BAD_PARAMETERS });
+    expect(&"use of memory that is gone", &invert, gone)?;
     close(session)?;
     all_is_well()
 }
@@ -1479,7 +1580,7 @@ pub fn message_changes_during_a_call() -> TestResult {
             write(at + 8 * n as u64, *word);
         }
         // Not through `Call`, which would find all this wrong.
-        let a = smc::call(RETURN_FROM_RPC, &[0, 0, call.ticket as u64]);
+        let a = resume(&[0, 0, call.ticket as u64]);
         check!(
             a.w(0) == OK,
             "round {round}: the call ended with {:#x}",
@@ -1623,6 +1724,22 @@ pub fn crash_with_others_waiting() -> TestResult {
 /// What `asks` in TA.md says of one parameter: the type for the TA and whether it has a pointer, or the error.
 fn param_answer(p: [u64; 4], live: &[(u64, u64, u64)]) -> Result<(u64, bool), u32> {
     let kind = p[0] & 0xff;
+    if FFA && kind > 3 {
+        // Here only a handle names memory, and the size of the memory is that of its pages.
+        let Some((_, start, size)) = live.iter().find(|m| m.0 == p[3]) else {
+            return match (kind, p[3]) {
+                (5..=7, NO_MEMORY) => Ok((kind, false)),
+                (5..=7, _) => Err(OUT_OF_MEMORY),
+                _ => Err(BAD_PARAMETERS),
+            };
+        };
+        let room = (start + size).div_ceil(PAGE) * PAGE;
+        return match (start + p[1] % (1 << 48)).checked_add(p[2]) {
+            _ if kind > 7 => Err(BAD_PARAMETERS),
+            Some(end) if end <= room => Ok((kind, true)),
+            _ => Err(SECURITY),
+        };
+    }
     match kind {
         0..=3 => Ok((kind, false)),
         5..=7 => {
@@ -1650,11 +1767,11 @@ pub fn random_commands() -> TestResult {
         (COOKIES[2], 0xff8, 8),
     ];
     for (n, (cookie, offset, size)) in LIVE.into_iter().enumerate() {
-        put_list(LISTS, pages(BIG + 1000 * PAGE * n as u64, 701));
-        expect(
-            &"register",
-            &Message::register(LISTS + offset, size, cookie),
-            Done(SUCCESS),
+        register(
+            cookie,
+            offset,
+            size,
+            pages(BIG + 1000 * PAGE * n as u64, 701),
         )?;
     }
     let dead = dead_session()?;
@@ -1688,7 +1805,7 @@ pub fn random_commands() -> TestResult {
             _ => session,
         };
         let opens = random.below(8) == 0;
-        let way = if random.below(12) == 0 {
+        let way = if !FFA && random.below(12) == 0 {
             Way::Arg
         } else {
             Way::RpcArg
@@ -1713,7 +1830,10 @@ pub fn random_commands() -> TestResult {
                 .find(|m| m.0 == p[3])
                 .map_or(0, |m| (m.1 + p[1]) % PAGE)
         };
-        let large = |p: &[u64; 4]| matches!(p[0] & 0xff, 5..=7) && start(p) + p[2] > 512 * PAGE;
+        let large = |p: &[u64; 4]| {
+            let named = matches!(p[0] & 0xff, 5..=7) && p[3] != NO_MEMORY;
+            named && start(p) + p[2] > 512 * PAGE
+        };
         let want = if count > 4 || !given.iter().all(valid) {
             Done(BAD_PARAMETERS)
         } else if let Some(error) = wrong {
@@ -1751,7 +1871,8 @@ pub fn random_commands() -> TestResult {
                 2 | 3 => [types, pointers, p[3]],
                 // NULL has no size.
                 10 | 11 => [p[1], 0, p[3]],
-                _ => [p[1], p[2], p[3]],
+                6 | 7 if p[3] == NO_MEMORY => [p[1], 0, p[3]],
+                _ => ffa::param(*p)[1..].try_into().unwrap_or([0; 3]),
             };
             let got = [1, 2, 3].map(|i| call.param(n as u64, i));
             check!(
@@ -1765,7 +1886,10 @@ pub fn random_commands() -> TestResult {
     }
     println!("nwtest: note random commands: {seen:?} times {codes:x?}");
     check!(
-        seen.iter().all(|&n| n >= 20),
+        codes
+            .iter()
+            .zip(seen)
+            .all(|(&c, n)| n >= 20 || FFA && c == NOT_SUPPORTED),
         "the random commands do not reach every answer"
     );
     close(session)?;
@@ -1791,6 +1915,10 @@ fn random_param(random: &mut Random, live: &[(u64, u64, u64)]) -> [u64; 4] {
             } else {
                 0
             };
+            if FFA && address == 0 {
+                let kind = 5 + random.below(3);
+                return [kind, random.next(), random.next(), NO_MEMORY];
+            }
             [9 + random.below(3), address, random.next(), random.next()]
         }
         _ => {
@@ -1824,12 +1952,7 @@ pub fn race_parameters() -> TestResult {
     second_core::start()?;
     let session = open()?;
     register(COOKIE, 0, 2 * PAGE, pages(DATA, 2))?;
-    put_list(LISTS, pages(BIG, 600));
-    expect(
-        &"600 pages",
-        &Message::register(LISTS, 600 * PAGE, COOKIES[1]),
-        Done(SUCCESS),
-    )?;
+    register(COOKIES[1], 0, 600 * PAGE, pages(BIG, 600))?;
     let at = page_of(0);
     let memory = [ATTR_RMEM_INOUT, 0, 64, COOKIE];
     Message::invoke(session, INVERT_IN_PLACE, &[memory]).put(at);
@@ -1844,13 +1967,17 @@ pub fn race_parameters() -> TestResult {
             [
                 ATTR_RMEM_INOUT,
                 ATTR_RMEM_INOUT,
-                ATTR_RMEM_INOUT,
+                // By FF-A no address is a good one.
+                if FFA { ATTR_TMEM_IN } else { ATTR_RMEM_INOUT },
                 ATTR_RMEM_IN,
             ],
         ),
         target(at + 40, [0, 100, PAGE - 1, 2 * PAGE]),
         target(at + 48, [64, 1, 600 * PAGE, u64::MAX]),
-        target(at + 56, [COOKIE, COOKIES[1], COOKIES[1], NO_COOKIE]),
+        target(
+            at + 56,
+            [COOKIE, COOKIES[1], COOKIES[1], NO_COOKIE].map(ffa::handle),
+        ),
         // The content of the buffer changes, too.
         target(DATA, [0, 1, 2, 3]),
     ])?;
@@ -1885,5 +2012,145 @@ pub fn race_parameters() -> TestResult {
     close(session)?;
     unregister(COOKIE)?;
     unregister(COOKIES[1])?;
+    all_is_well()
+}
+
+// ---- Only by FF-A
+
+/// Memory that a suspended call uses stays, also if only its message lies there.
+pub fn ffa_reclaim_during_a_call() -> TestResult {
+    let session = open()?;
+    register(COOKIE, 0, PAGE, pages(page_of(0), 1))?;
+    let handle = ffa::handle(COOKIE);
+    long_message(session, LONGEST).put(page_of(0));
+    arch::interrupt_after(Some(300));
+    let first = Call::send(Way::Registered(COOKIE, 0), 0);
+    arch::interrupt_after(None);
+    let mut first = first?;
+    first.expect(&"a long call", Step::Interrupted)?;
+    for _ in 0..3 {
+        let w = ffa::take_back(COOKIE);
+        check!(w == ffa::failed(ffa::DENIED), "memory of a call: {w:x?}");
+        let w = ffa::end_use(handle);
+        let busy = ffa::reply([0xffff_fffc, 0, 0, 0, 0]);
+        check!(w == busy, "memory of a call has no use: {w:x?}");
+    }
+    // Others come and go, and the buffers too.
+    ffa::fast_calls()?;
+    register(COOKIES[1], 0, PAGE, pages(DATA, 1))?;
+    unregister(COOKIES[1])?;
+    let w = ffa::ffa([ffa::F_RXTX_UNMAP, 0, 0, 0, 0, 0, 0, 0]);
+    check!(w == ffa::done(), "unmap during a call: {w:x?}");
+    let w = ffa::ffa([ffa::F_RXTX_MAP, ffa::TX, ffa::RX, 1, 0, 0, 0, 0]);
+    check!(w == ffa::done(), "map during a call: {w:x?}");
+    first.finish()?;
+    long_is_right(&first)?;
+    let w = ffa::end_use(handle);
+    check!(w == ffa::reply([0; 5]), "memory after a call: {w:x?}");
+    unregister(COOKIE)?;
+    close(session)?;
+    all_is_well()
+}
+
+/// Linux may share a page twice. A call that names it by the second handle waits while the first one is in the TA, as any
+/// other call does, and each handle goes back on its own.
+pub fn ffa_two_handles_for_one_page() -> TestResult {
+    let session = open()?;
+    let [one, two, _] = COOKIES;
+    let page = page_of(0);
+    register(one, 0, PAGE, pages(page, 1))?;
+    register(two, 0, PAGE, pages(page, 1))?;
+    check!(
+        ffa::handle(one) != ffa::handle(two),
+        "one handle for two shares"
+    );
+    // Both messages lie in the page. `Call` compares it as a whole, so only the first one uses it.
+    long_message(session, LONGEST).put(page);
+    arch::interrupt_after(Some(300));
+    let a = begin(Way::Registered(one, 0), 0);
+    arch::interrupt_after(None);
+    check!(a.w(0) == RPC_INTERRUPT, "a long call: {:#x}", a.w(0));
+    let second = page + 2048;
+    long_message(session, LONG).put_only(second);
+    let b = begin(Way::Registered(two, 2048), 0);
+    let request = second + message_size(2);
+    let waits = b.w(0) == RPC_COMMAND && read32(request) == 4 && read(request + 40) == 0;
+    check!(waits, "a call with the second handle: {:#x}", b.w(0));
+    for cookie in [one, two] {
+        let w = ffa::take_back(cookie);
+        check!(w == ffa::failed(ffa::DENIED), "memory of two calls: {w:x?}");
+    }
+    let end = |mut a: Answer, at: u64| {
+        let late = after(10000);
+        while a.w(0) != OK && !late() {
+            a = resume(&[0, 0, a.w(3) as u64, 0]);
+        }
+        Got::read(at)
+    };
+    let got = end(a, page);
+    check!(got == Said(SUCCESS), "the first call: {got}");
+    let w = ffa::take_back(one);
+    check!(w == ffa::done(), "the first handle: {w:x?}");
+    let w = ffa::take_back(two);
+    check!(w == ffa::failed(ffa::DENIED), "the second handle: {w:x?}");
+    let got = end(b, second);
+    check!(got == Said(SUCCESS), "the second call: {got}");
+    unregister(two)?;
+    close(session)?;
+    all_is_well()
+}
+
+/// Calls that wait hold as much memory as there can be. The next large one is refused, but a small one of somebody else
+/// has to pass. Only with Verusty, as OP-TEE has no such limit.
+pub fn ffa_large_calls_wait() -> TestResult {
+    // Four of them and the pages of small calls in between fit into the 16384 pages for all calls.
+    const LARGE: u64 = 4000;
+    const NAMES: [u64; 4] = [0x1a_0001, 0x1a_0002, 0x1a_0003, 0x1a_0004];
+    let [data, more, _] = COOKIES;
+    let session = open()?;
+    for (n, name) in NAMES.into_iter().enumerate() {
+        let from = BIG + LARGE * PAGE * n as u64;
+        let shared = ffa::share_list(name, 0, LARGE, |n| from + PAGE * (n ^ 1));
+        check!(shared.is_ok(), "share {LARGE} pages: {shared:x?}");
+    }
+    register(more, 0, 1024 * PAGE, pages(BIG, 1024))?;
+    register(data, 0, PAGE, pages(DATA, 1))?;
+    write(DATA, 0x1234);
+    let mut first = start_long(0, session)?;
+    let params = NAMES.map(|name| [ATTR_RMEM_IN, 0, 8, name]);
+    let large = Message::invoke(session, DESCRIBE, &params);
+    let start = arch::counter();
+    let mut calls = [
+        Call::start(1, &large)?,
+        Call::start(
+            2,
+            &Message::invoke(session, INVERT_IN_PLACE, &[[ATTR_RMEM_INOUT, 0, 8, data]]),
+        )?,
+        Call::start(3, &Message::open(TA))?,
+    ];
+    let ticks = arch::counter() - start;
+    println!(
+        "nwtest: note a call with {} single pages, and two small ones: {} us",
+        4 * LARGE,
+        ticks * 1_000_000 / arch::counter_frequency()
+    );
+    for call in &calls {
+        call.expect_waits(&"a call beside a large one")?;
+    }
+    let one_more = Message::invoke(session, DESCRIBE, &[[ATTR_RMEM_IN, 0, 8, more]]);
+    expect(&"one more large call", &one_more, Done(OUT_OF_MEMORY))?;
+    first.finish()?;
+    long_is_right(&first)?;
+    finish_all(&mut calls)?;
+    for call in &calls {
+        call.expect(&"a call that waited", Step::Ended(Said(SUCCESS)))?;
+    }
+    check!(read(DATA) == !0x1234, "the TA wrote {:#x}", read(DATA));
+    close(read32(page_of(3) + 8))?;
+    expect(&"a large call later", &one_more, Said(SUCCESS))?;
+    for name in NAMES.into_iter().chain([more, data]) {
+        unregister(name)?;
+    }
+    close(session)?;
     all_is_well()
 }

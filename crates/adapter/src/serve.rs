@@ -176,7 +176,7 @@ pub open spec fn may_leave(b: Kernel, core: usize, u: usize, p: Pending, q: Requ
 }
 
 /// A step of the calls for `u`, from `s` to `b`, keeps what the adapter knows of the others.
-proof fn others_stay(a: Kernel, s: State, b: Kernel, u: int)
+pub(crate) proof fn others_stay(a: Kernel, s: State, b: Kernel, u: int)
     requires
         fits(s, a.calls),
         fits(b.threads, b.calls),
@@ -210,7 +210,7 @@ proof fn others_stay(a: Kernel, s: State, b: Kernel, u: int)
 }
 
 /// `todo` and the stage of the thread say the same, after each of the three steps.
-proof fn beginning_has_stage(t: State, v: Calls, u: int, q: Request, pages: Seq<Seq<u64>>, can_wait: bool, todo: Todo, f: Frame, z: State, y: Calls)
+pub(crate) proof fn beginning_has_stage(t: State, v: Calls, u: int, q: Request, pages: Seq<Seq<u64>>, can_wait: bool, todo: Todo, f: Frame, z: State, y: Calls)
     requires
         begins(t, v, u, q, pages, can_wait, todo, f, z, y),
         0 <= u < v.work.len(),
@@ -251,7 +251,7 @@ proof fn trap_has_stage(t: State, v: Calls, u: int, trap: Trap, f: Frame, todo: 
 }
 
 /// Nothing happened in the spaces.
-proof fn quiet_log(w: World, log: Seq<Done>)
+pub(crate) proof fn quiet_log(w: World, log: Seq<Done>)
     ensures
         log.is_prefix_of(log),
         flushed_after_removal(w, w, log.skip(log.len() as int)),
@@ -261,7 +261,7 @@ proof fn quiet_log(w: World, log: Seq<Done>)
 }
 
 /// `a` with other registrations, none of which a call uses.
-proof fn quiet_step_fits(a: Kernel, z: Kernel)
+pub(crate) proof fn quiet_step_fits(a: Kernel, z: Kernel)
     requires
         between_steps(a),
         z.calls == a.calls,
@@ -299,7 +299,7 @@ proof fn quiet_step_fits(a: Kernel, z: Kernel)
 }
 
 /// Between two steps the entries are settled, as `turn` wants it.
-proof fn entries_are_settled(a: Kernel)
+pub(crate) proof fn entries_are_settled(a: Kernel)
     requires
         between_steps(a),
     ensures
@@ -445,7 +445,7 @@ impl Adapter {
     }
 
     /// An event was refused.
-    proof fn is_as_before(&self, a: Adapter)
+    pub(crate) proof fn is_as_before(&self, a: Adapter)
         requires
             a.whole(),
             a.table is Some,
@@ -461,7 +461,7 @@ impl Adapter {
     }
 
     /// The same calls and the same that is kept of them.
-    proof fn fits_as(&self, a: Adapter)
+    pub(crate) proof fn fits_as(&self, a: Adapter)
         requires
             self.waiting == a.waiting,
             self.tas == a.tas,
@@ -585,7 +585,7 @@ impl Adapter {
         let ghost changes0 = a@.window.changes();
         let ghost past0 = old(glue).past();
         let header = [self.copy[0], self.copy[1], self.copy[2], self.copy[3]];
-        let request = read_message(&self.copy, place.room, rpc);
+        let request = self.allow(read_message(&self.copy, place.room, rpc));
         proof {
             only_the_copy_counts(self.copy@, w, place.room as int, rpc);
             assert(request == request_of(k.known, x, seq![first]));
@@ -630,7 +630,7 @@ impl Adapter {
             Message::ForTa => {
                 let copied = first_words(&self.copy);
                 assert(w =~= copied@.take(w.len() as int));
-                match read_asked(&self.registry, Ghost(k.known), &copied, Ghost(w)) {
+                match read_asked(&self.registry, self.ffa, Ghost(k.known), &copied, Ghost(w)) {
                     Err(ret) => ret,
                     Ok(q) => return self.ask(a, core, thread, x, Waiting { place, own, objs: [None; PARAMS], copied }, q, rpc, Ghost(past0), Ghost(first), frame, glue, hw),
                 }
@@ -655,6 +655,15 @@ impl Adapter {
             glue,
             Ghost(hw.log()),
         )
+    }
+
+    /// `outcome::allowed` for the code.
+    fn allow(&self, q: Message) -> (r: Message)
+        ensures
+            r == allowed(self.ffa, q),
+    {
+        let registers = matches!(q, Message::Register { .. } | Message::Unregister { .. });
+        if self.ffa && registers { Message::Answer { ret: TEE_ERROR_BAD_PARAMETERS } } else { q }
     }
 
     /// The message makes no sense as a whole. Nothing is written.
@@ -855,7 +864,7 @@ impl Adapter {
     }
 
     /// A call that needed no TA is over: nothing is held any more, and the thread is free.
-    fn finish(&mut self, a: Ghost<Adapter>, core: usize, t: Ghost<usize>, own: Option<usize>)
+    pub(crate) fn finish(&mut self, a: Ghost<Adapter>, core: usize, t: Ghost<usize>, own: Option<usize>)
         requires
             old(self).serves(a@, core, t@, only(index(own)), None),
             own matches Some(o) ==> o < MEMORIES,

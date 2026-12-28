@@ -1,4 +1,5 @@
-// Entry from TF-A, the vector table for its dispatcher (opteed), and the exception vectors.
+// Entry from TF-A, the ways in and out for its two dispatchers (a vector table for opteed, a loop for spmd), and the
+// exception vectors.
 // docs/BOOT.md describes the contract.
 
 // From here on an ordinary access of the kernel to memory of S-EL0 faults. Only `ldtr` and `sttr` still work. Before Armv8.1
@@ -121,6 +122,7 @@ _start:
     b.lo    3b
     mov     x0, x2                      // the address of the device tree
     bl      {boot}
+    cbnz    x0, ffa_ready
     adrp    x1, vector_table
     add     x1, x1, :lo12:vector_table
     mov     x2, xzr
@@ -242,6 +244,54 @@ enter_system_reset:
     bl      {system_reset}
     return_to_monitor 8
 
+// From here on for spmd. It has no table: each message comes behind our own `smc`, in x0 to x7, and the next `smc` takes the
+// answer along.
+
+// A new core, as in `enter_cpu_on`.
+.global ffa_secondary
+ffa_secondary:
+    init_el1
+    bl      mmu_on
+    set_stack
+    bl      {cpu_on}
+// The start of this core is over. FFA_MSG_WAIT, and all else 0.
+ffa_ready:
+    ldr     w0, ={MSG_WAIT}
+    mov     x1, xzr
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    mov     x5, xzr
+    mov     x6, xzr
+    mov     x7, xzr
+ffa_loop:
+    // Under some versions TF-A passes these on to Linux, and they hold what the compiler left there.
+    mov     x8, xzr
+    mov     x9, xzr
+    mov     x10, xzr
+    mov     x11, xzr
+    mov     x12, xzr
+    mov     x13, xzr
+    mov     x14, xzr
+    mov     x15, xzr
+    mov     x16, xzr
+    mov     x17, xzr
+    smc     #0
+    // Nothing is kept on the stack from one message to the next, nor in any other register.
+    set_stack
+    sub     sp, sp, #64
+    stp     x0, x1, [sp]
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    mov     x0, sp
+    bl      {ffa_call}
+    ldp     x0, x1, [sp]
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    b       ffa_loop
+
 // Stops this core for good, with every exception masked.
 .global stop
 stop:
@@ -265,6 +315,7 @@ stop:
 .endm
 
 .balign 0x800
+.global exception_vectors
 exception_vectors:
     vector  0
     vector  1

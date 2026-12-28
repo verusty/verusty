@@ -303,11 +303,12 @@ pub struct Adapter {
     pub(crate) running: [usize; CORES],
     /// There is one start, also if it fails.
     pub(crate) tried: bool,
+    pub(crate) ffa: bool,
 }
 
 impl Adapter {
     pub open(crate) spec fn known(&self) -> Known {
-        Known { started: self.table is Some, ram: self.map@, all: self.registry@, pieces: self.registry.pieces() }
+        Known { started: self.table is Some, ffa: self.ffa, ram: self.map@, all: self.registry@, pieces: self.registry.pieces() }
     }
 
     pub open(crate) spec fn threads(&self) -> State {
@@ -412,6 +413,7 @@ impl Adapter {
             waiting: [None; THREADS],
             running: [0; CORES],
             tried: false,
+            ffa: false,
         }
     }
 
@@ -450,6 +452,7 @@ impl Adapter {
     /// the others are as in `Tas::start`. False if one of them makes no sense, or if this is not the first time.
     pub fn start_all<H: Hardware>(
         &mut self,
+        ffa: bool,
         map: RamMap,
         leaf_at: u64,
         built_in: BuiltIn,
@@ -468,6 +471,7 @@ impl Adapter {
             r == final(self).kernel().known.started,
             r ==> final(self).kernel().calls.built_in == built_in,
             r ==> final(self).kernel().known.ram == map@,
+            r ==> final(self).kernel().known.ffa == ffa,
             r ==> ({
                 let w = final(self).kernel().calls.world;
                 w.pool == pool && w.tables == tables && w.image == image
@@ -479,6 +483,7 @@ impl Adapter {
             return false;
         }
         self.tried = true;
+        self.ffa = ffa;
         self.map = map;
         if !self.tas.start(built_in, tables, pool, kernel, image, hw) {
             return false;
@@ -601,12 +606,12 @@ impl Adapter {
         &&& a.whole() && a.table is Some && between_steps(a.kernel())
         &&& busy(a.threads(), self.threads(), self.registry@, core, t, pins, making)
         &&& pages_are_normal(self.registry@, self.map@)
-        &&& self.map == a.map && self.tas == a.tas && self.waiting == a.waiting
+        &&& self.ffa == a.ffa && self.map == a.map && self.tas == a.tas && self.waiting == a.waiting
         &&& self.running@ == a.running@.update(core as int, t)
     }
 
     /// The object of a registration goes, before anybody else could use it.
-    fn drop_new(&mut self, a: Ghost<Adapter>, core: usize, t: Ghost<usize>, pins: Ghost<Seq<bool>>, obj: usize)
+    pub(crate) fn drop_new(&mut self, a: Ghost<Adapter>, core: usize, t: Ghost<usize>, pins: Ghost<Seq<bool>>, obj: usize)
         requires
             obj < MEMORIES,
             old(self).serves(a@, core, t@, pins@.update(obj as int, true), Some(obj as int)),
@@ -632,7 +637,7 @@ impl Adapter {
 
     /// A registration is over: the core releases its object, and only then it is forgotten. False, and nothing has changed,
     /// if another call uses the memory.
-    fn end(&mut self, a: Ghost<Adapter>, core: usize, t: Ghost<usize>, pins: Ghost<Seq<bool>>, obj: usize, handle: u32) -> (r: bool)
+    pub(crate) fn end(&mut self, a: Ghost<Adapter>, core: usize, t: Ghost<usize>, pins: Ghost<Seq<bool>>, obj: usize, handle: u32) -> (r: bool)
         requires
             old(self).serves(a@, core, t@, pins@, None),
             obj < MEMORIES,
@@ -688,7 +693,7 @@ impl Adapter {
     }
 
     /// `a` is between two steps.
-    proof fn a_is_sound(&self, a: Adapter)
+    pub(crate) proof fn a_is_sound(&self, a: Adapter)
         requires
             a.whole(),
             a.table is Some,
@@ -915,7 +920,7 @@ impl Adapter {
     }
 
     /// The registration that this call began is given up. `b` is what was known before.
-    fn give_up(&mut self, a: Ghost<Adapter>, core: usize, t: Ghost<usize>, pins: Ghost<Seq<bool>>, obj: usize, b: Ghost<Known>)
+    pub(crate) fn give_up(&mut self, a: Ghost<Adapter>, core: usize, t: Ghost<usize>, pins: Ghost<Seq<bool>>, obj: usize, b: Ghost<Known>)
         requires
             obj < MEMORIES,
             pins@.len() == OBJECTS,
@@ -942,7 +947,7 @@ impl Adapter {
     }
 }
 
-proof fn entry_keeps_normal(all: All, o: int, m: Registered, ram: crate::ram::Ram)
+pub(crate) proof fn entry_keeps_normal(all: All, o: int, m: Registered, ram: crate::ram::Ram)
     requires
         pages_are_normal(all, ram),
         0 <= o < all.len(),

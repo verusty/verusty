@@ -21,6 +21,8 @@ REPO = Path(__file__).resolve().parent.parent
 TARGET = "aarch64-unknown-none-softfloat"
 FROM_STACK = ["bl1.bin", "bl2.bin", "bl31.bin", "bl32_extra2.bin"]
 FROM_BL32_DIR = ["bl32.bin", "bl32_extra1.bin"]
+# By FF-A these come from a folder of their own in the stack. TF-A is built for it, and BL32 has a manifest.
+FFA_IMAGES = ["bl1.bin", "bl2.bin", "bl31.bin", "tos_fw_config.dtb"]
 QEMU = (
     "qemu-system-aarch64 -nographic -cpu max,sme=off,pauth-impdef=on -d unimp "
     "-semihosting-config enable=on,target=native -m 1057 -bios bl1.bin "
@@ -51,22 +53,38 @@ MESSAGE_TESTS = """
 """.split()
 # Those with a TA. OP-TEE brings its own.
 SESSION_TESTS = """
-    session_open_use_close guessed_sessions memory_for_a_ta interrupted_call forged_tickets
-    answers_to_requests waiter_without_wake_up close_during_a_call all_threads_suspended
-    race_for_a_ticket race_two_clients calls_beside_a_ta
+    session_open_use_close guessed_sessions memory_for_a_ta interrupted_call
+    interrupted_call_on_the_second_core core_off_during_a_call forged_tickets answers_to_requests
+    waiter_without_wake_up close_during_a_call all_threads_suspended race_for_a_ticket race_two_clients
+    calls_beside_a_ta
 """.split()
 # Those where only Verusty is exact enough, or where OP-TEE does something else.
 VERUSTY_SESSION_TESTS = """
     ta_without_room_for_a_request bad_parameters_for_a_ta used_tickets memory_in_use
     message_changes_during_a_call more_sessions_than_room crash_with_others_waiting random_commands
-    race_parameters text_of_a_ta system_instructions
+    race_parameters text_of_a_ta system_instructions system_instructions_on_the_second_core
+""".split()
+# By FF-A. Some of the tests above come again, as they are about messages and not about the way.
+FFA_TESTS = """
+    ffa_version psci_version smccc_version ffa_ids ffa_buffers ffa_partitions ffa_partition_list
+    ffa_unknown_functions ffa_messages ffa_message_place open_session_unknown_ta open_session_malformed
+    commands_without_session unknown_commands ffa_share_use_reclaim ffa_bad_registers
+    ffa_bad_descriptors ffa_bad_ranges ffa_fragments ffa_handles ffa_reclaim_during_a_call
+    ffa_two_handles_for_one_page ffa_full_table ffa_share_race
+""".split()
+VERUSTY_FFA_TESTS = """
+    ffa_features ffa_version_is_a_new_start ffa_every_bit_of_a_descriptor ffa_every_length
+    ffa_random_calls
 """.split()
 TESTS = {
     "optee": CALL_TESTS + MESSAGE_TESTS + SESSION_TESTS + ["register_report"],
     "stage1": CALL_TESTS + MESSAGE_TESTS + ["register_report"],
     "stage2": CALL_TESTS + MESSAGE_TESTS + SESSION_TESTS + VERUSTY_SESSION_TESTS + ["register_report"],
+    "optee-ffa": FFA_TESTS + SESSION_TESTS,
+    # A message by FF-A always has room for a request.
+    "stage2-ffa": FFA_TESTS + VERUSTY_FFA_TESTS + SESSION_TESTS + VERUSTY_SESSION_TESTS[1:] + ["ffa_large_calls_wait"],
 }
-EXPECT = list(TESTS)
+EXPECT = [name for name in TESTS if not name.endswith("-ffa")]
 MIN_SMCS = 4096
 
 # What Verusty has to print on the secure console, in this order. Then TF-A stops the machine. Other lines may
@@ -89,7 +107,7 @@ SVE_LINE = "This chip has SVE. If nothing follows, build TF-A with ENABLE_SVE_FO
 # TF-A panics on purpose while it waits for the power to go, so this may be cut off anywhere.
 LAST_WORDS = "PANIC at PC : 0x"
 
-BEGIN = re.compile(r"begin expect=(\w+) tests=(\d+) seed=(0x[0-9a-f]+)")
+BEGIN = re.compile(r"begin expect=([\w-]+) tests=(\d+) seed=(0x[0-9a-f]+)")
 LIST = re.compile(r"list (\w+)")
 TEST = re.compile(r"test (\w+) (passed|failed|ignored)")
 END = re.compile(r"end passed=(\d+) failed=(\d+) ignored=(\d+) smcs=(\d+)")
@@ -166,11 +184,21 @@ def judge(text, expect, tests, min_smcs=MIN_SMCS):
 def judge_secure(text, expect):
     """Returns the reasons to refuse what Verusty said on the secure console."""
     programs = expect != "stage1"
+    # By FF-A nobody tells us that the machine goes off.
+    ffa = expect.endswith("-ffa")
     lines = text.splitlines()
     if not lines or not re.fullmatch(REPORT[0], lines[0]):
         return [f"secure console, line 1: {lines[:1]} instead of {REPORT[0]!r}"]
     missing = REPORT[1:]
     crashes = false_panics = 0
+
+    def judge_programs():
+        if programs and not crashes:
+            return ["secure console: no crash of a TA, though the tests cause some"]
+        if programs and false_panics != 1:
+            return [f"secure console: {false_panics} times the text that looks like a panic, not once"]
+        return []
+
     for n, line in enumerate(lines[1:], 2):
         # Programs can only run once a core is ready.
         if programs and len(missing) == 1 and PROGRAM_LINE.fullmatch(line):
@@ -181,6 +209,8 @@ def judge_secure(text, expect):
             continue
         if programs and n == 2 and line == SVE_LINE:
             continue
+        if ffa and len(missing) == 1 and line.startswith("PANIC"):
+            return judge_programs() or judge_last_words(lines[n - 1:])
         if BAD_WORDS.search(line):
             return [f"secure console, line {n}: {line!r}"]
         if re.fullmatch(REPORT[0], line):
@@ -188,11 +218,11 @@ def judge_secure(text, expect):
         if re.fullmatch(missing[0], line):
             missing.pop(0)
         if not missing:
-            if programs and not crashes:
-                return ["secure console: no crash of a TA, though the tests cause some"]
-            if programs and false_panics != 1:
-                return [f"secure console: {false_panics} times the text that looks like a panic, not once"]
-            return judge_last_words(lines[n:])
+            if ffa:
+                return [f"secure console, line {n}: {line!r}, though nobody can have said so"]
+            return judge_programs() or judge_last_words(lines[n:])
+    if ffa and len(missing) == 1:
+        return judge_programs()
     return [f"secure console: no line {missing[0]!r}"]
 
 
@@ -207,8 +237,10 @@ def build(expect, profile):
     cmd = ["cargo", "build", "--locked", "-p", "nwtest", "--target", TARGET]
     if profile == "release":
         cmd.append("--release")
-    if expect != "optee":
-        cmd += ["--features", f"expect-{expect}"]
+    kind, _, ffa = expect.partition("-")
+    features = [f"expect-{kind}"] * (kind != "optee") + ["ffa"] * bool(ffa)
+    if features:
+        cmd += ["--features", ",".join(features)]
     subprocess.run(cmd, cwd=REPO, check=True)
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     return REPO / target_dir / TARGET / profile / "nwtest"
@@ -251,27 +283,35 @@ def test(args):
     if not stack:
         sys.exit("VERUSTY_STACK is not set: source scripts/env.sh first")
     stack = Path(stack).resolve()
-    bl32_dir = Path(args.bl32_dir).resolve() if args.bl32_dir else stack
-    sources = [stack / n for n in FROM_STACK] + [bl32_dir / n for n in FROM_BL32_DIR]
-    for path in sources:
+    expect = args.expect + "-ffa" * args.ffa
+    # With --ffa the original OP-TEE is another build as well, one that is the manager.
+    own = stack / ("ffa-optee" if args.expect == "optee" else "ffa") if args.ffa else stack
+    default = own if args.expect == "optee" else stack
+    bl32_dir = Path(args.bl32_dir).resolve() if args.bl32_dir else default
+    sources = {n: stack / n for n in FROM_STACK} | {n: bl32_dir / n for n in FROM_BL32_DIR}
+    if args.ffa:
+        sources |= {n: own / n for n in FFA_IMAGES}
+        if args.expect == "optee":
+            sources["bl32_extra2.bin"] = own / "bl32_extra2.bin"
+    for path in sources.values():
         if not path.is_file():
             sys.exit(f"missing: {path}")
 
-    elf = build(args.expect, args.profile)
+    elf = build(expect, args.profile)
     work = Path(tempfile.mkdtemp(prefix="nwtest-"))
     try:
-        for path in sources:
-            (work / path.name).symlink_to(path)
+        for name, path in sources.items():
+            (work / name).symlink_to(path.resolve())
         subprocess.run([objcopy(), "-O", "binary", elf, work / "bl33.bin"], check=True)
         start = time.monotonic()
         text, code = run_limited([*QEMU, "-smp", str(CORES)], work, args.timeout)
         seconds = time.monotonic() - start
 
-        errors, summary = judge(text, args.expect, TESTS[args.expect])
+        errors, summary = judge(text, expect, TESTS[expect])
         secure = work / "secure.log"
         secure_text = secure.read_text(errors="replace") if secure.is_file() else ""
         if args.expect != "optee":
-            errors += judge_secure(secure_text, args.expect)
+            errors += judge_secure(secure_text, expect)
         if code is None:
             errors.append(f"QEMU did not power off within {args.timeout} s and was killed")
         elif code != 0:
@@ -283,7 +323,7 @@ def test(args):
         for error in errors:
             print(f"ERROR: {error}")
         verdict = "FAILED" if errors else "OK"
-        print(f"{verdict}: expect={args.expect} profile={args.profile} {summary}, {seconds:.1f} s")
+        print(f"{verdict}: expect={expect} profile={args.profile} {summary}, {seconds:.1f} s")
         return 1 if errors else 0
     finally:
         if args.keep:
@@ -400,9 +440,21 @@ def self_test():
         [*start, *programs, " TA: created", off], [*start, *programs, off, "TA: created"],
         [*start, *programs, *start, off],
     ]
+    # By FF-A the kernel does not hear of the power-off, and TF-A's last words may be cut off or missing.
+    with_programs_ffa = [
+        [*start, *programs], [*start, more, *programs, "PANIC a"], [*start, *programs, "PANIC at PC : 0x0e0a1234", "x"],
+    ]
+    broken_ffa = [
+        start, [], start[:2], programs, [*start, *programs, off], [*start, *programs, off, "PANIC at PC : 0x0"],
+        [*start[:2], *programs], [*start, *programs[:3]], [*start, *programs, FALSE_PANIC], [*start, "PANIC at PC : 0x0"],
+        [*start, *programs, "PANIC in EL3"], [*start, *programs, "PANIC at PC : 0x0", "verusty: panic"],
+        [*start, *programs, "verusty: panic on core 0x0: x"], [*start, *programs, "verusty: exception: x"],
+        [*start, *programs, "verusty: unexpected interrupt 8"], [*start, *programs, *start],
+    ]
     for expect, transcripts, good in [
         ("stage1", good_secure, True), ("stage1", broken_secure, False), ("stage1", with_programs, False),
         ("stage2", with_programs, True), ("stage2", broken_programs + broken_secure, False),
+        ("stage2-ffa", with_programs_ffa, True), ("stage2-ffa", broken_ffa, False), ("stage2", with_programs_ffa, False),
     ]:
         for transcript in transcripts:
             if (not judge_secure("\r\n".join(transcript), expect)) != good:
@@ -414,7 +466,7 @@ def self_test():
         body += [f"nwtest: list {name}" for name in tests]
         body += [f"nwtest: test {name} passed" for name in tests]
         body += [f"nwtest: end passed={len(tests)} failed=0 ignored=0 smcs={MIN_SMCS}"]
-        for other in EXPECT:
+        for other in TESTS:
             errors = judge("\n".join(body), other, TESTS[other])[0]
             if (not errors) != (other == expect):
                 bad.append(f"list of {expect} judged as {other}: {errors}")
@@ -436,7 +488,7 @@ def self_test():
 
     for line in bad:
         print(f"ERROR: self-test: {line}")
-    print(f"{'FAILED' if bad else 'OK'}: self-test, {len(broken) + len(broken_secure) + len(broken_programs)} broken transcripts")
+    print(f"{'FAILED' if bad else 'OK'}: self-test, {len(broken) + len(broken_secure) + len(broken_programs) + len(broken_ffa)} broken transcripts")
     return 1 if bad else 0
 
 
@@ -444,6 +496,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--expect", choices=EXPECT, default="optee",
                    help="kind of BL32 (default: optee)")
+    p.add_argument("--ffa", action="store_true",
+                   help="by FF-A, with BL32 as the manager: TF-A from ffa or ffa-optee in $VERUSTY_STACK")
     p.add_argument("--bl32-dir", metavar="DIR",
                    help="folder with bl32.bin and bl32_extra1.bin (default: $VERUSTY_STACK)")
     p.add_argument("--profile", choices=["debug", "release"], default="debug",
@@ -453,6 +507,8 @@ def main():
     p.add_argument("--self-test", action="store_true",
                    help="check that broken transcripts are refused; needs no QEMU")
     args = p.parse_args()
+    if args.ffa and args.expect == "stage1":
+        p.error("FF-A came after stage 1")
     # So that SIGTERM and SIGHUP run the clean-up as well.
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
         signal.signal(s, lambda n, _: sys.exit(128 + n))

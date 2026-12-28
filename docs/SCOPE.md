@@ -183,10 +183,10 @@ Outside the verified core we use the crates that RF-A uses, instead of writing o
 | Device tree | `dtoolkit` |
 | Locks | `spin` |
 | Interrupts, timer (when needed) | `arm-gic`, `arm-generic-timer` |
-| FF-A (stage 3) | `arm-ffa` |
+| FF-A | None so far. `arm-ffa` 0.6.0 reads only access descriptors of version 1.2, and only whole lists, while Linux sends those of 1.1 in fragments [S]. So a verified parser of our own does it, see [FFA.md](FFA.md) |
 
 A crate that runs in the secure world is trusted code: its version is pinned, and [TRUSTED.md](TRUSTED.md) names it. The core itself depends only on `vstd`. Page tables that show memory of Linux or of TAs, and the checks
-of what Linux sends, stay in verified code. Those of the image itself are made once at boot by `aarch64-paging`, and checked at every boot. If `arm-ffa` decodes messages, a proof must hold for whatever it returns, and it must be shown not to panic.
+of what Linux sends, stay in verified code. Those of the image itself are made once at boot by `aarch64-paging`, and checked at every boot.
 
 ## Security goal
 
@@ -266,15 +266,16 @@ algorithms, 4,200 for storage without RPMB, and 4,000 for the ELF loader [M]. On
 basis for any number.
 
 **What it took** [M], elapsed, with proofs, tests and reviews by agents: P and 0 about 4 hours, stage 1 about 5 and a half, stage 2 about 8. Together **about 18**, a little below the estimate.
+Stage 3b took **about 10**, in the middle of its new estimate of 6 to 15.
 
-**New estimate for the rest** [E], also in elapsed hours and without human reviews:
+**New estimate for the rest** [E], made after stage 2, also in elapsed hours and without human reviews:
 
 | 3b | 3a | 4 | 5 | 6 | 7 | Sum |
 |---|---|---|---|---|---|---|
 | 6-15 | 4-12 | 8-25 | 10-30 | 15-45 | 6-20 | **49-147** |
 
 It is a judgement from three data points, and less certain the later the stage. So far nearly all work was in our own small kernel. Stages 5 to 7 need much more code around it: the libraries for TAs, a loader, crypto, storage.
-The first number to check it against is that of 3b. Stage 8 and the security proof (S) are not estimated.
+The first number to check it against was that of 3b, and it fits. Stage 8 and the security proof (S) are not estimated.
 
 **SMC first,** since the tested QEMU stack uses it and only BL32 changes. **FF-A next,** so that the core's memory interface has two users early.
 Without a hypervisor in the secure world (3b), Verusty must then be the partition manager (SPMC) itself: discovery, message buffers, sharing with descriptors in
@@ -291,6 +292,7 @@ RF-A has no dispatcher for OP-TEE, only FF-A [S].
    invalidation, and afterwards it does not touch them. Their content may change at any time, and two handles may overlap.
 3. **What we assume about the manager is one named specification,** not spread over the theorems. In 3b we prove it for our manager. In 3a it is trusted, until
    Verusium proves the same statement.
+   One part of it is known not to hold for Hafnium: if the list of pages breaks off in the middle, Hafnium counts the memory as ours all the same [S]. 3a has to ask again until the list is complete, or the interface gets a third state.
 4. **What the platform decides stays outside the core and the endpoint:** load address, secure ranges, how we start and return, the number of the core, and the interrupt controller.
 
 ## Tests
@@ -324,4 +326,7 @@ The layers follow RF-A, which has unit tests on the host with a fake platform, a
 
 Stages P, 0 and 1 are done, on QEMU. P and 0 together took about 4 hours [M], where we had estimated 6 to 21. Stage 1 took about 5 and a half [M], against 4 to 12.
 Stage 2 is done too, on QEMU, in about 8 hours [M], against 10 to 30. Its limits are in [TA.md](TA.md): one built-in TA, 16 sessions, and a table of registrations that a client can fill.
-Next is stage 3b.
+Stage 3b is done too, on QEMU, in about 10 hours [M], against 6 to 15. The same image works by SMC and by FF-A. [FFA.md](FFA.md) has the design, the theorems and the limits.
+Next is stage 3a, with Hafnium.
+
+**Still to decide:** a call that is open during a kexec stays for ever, by both ways. By FF-A we could end it when the new kernel asks for the version. By SMC there is no sign of a new kernel.

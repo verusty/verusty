@@ -1,6 +1,6 @@
 //! A list of named tests, and the lines that scripts/test-nw.py reads.
 use crate::console::println;
-use crate::{smc, tests};
+use crate::{second_core, smc, tests};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TestError {
@@ -58,6 +58,7 @@ pub fn run_all() {
             }
             Err(TestError::Failed) => {
                 failed += 1;
+                second_core::stop();
                 "failed"
             }
             Err(TestError::Ignored) => {

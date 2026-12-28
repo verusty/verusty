@@ -234,6 +234,33 @@ proof fn change_strands_nothing(s: State, z: State, t: int, o: int, pinned: bool
     }
 }
 
+/// For one object. With the statement about all of them in sight the prover goes from parent to parent, and needs 2 GB.
+proof fn change_keeps_parent(s: State, z: State, t: int, o: int, pinned: bool, k: int)
+    requires
+        inv(s),
+        object_change(s, z, t, o, pinned),
+        z.is_obj(k),
+    ensures
+        z.objs[k].parent matches Some(p) ==> {
+            &&& z.objs[k].kind == Kind::Session
+            &&& z.objs[k].phase != Phase::Free
+            &&& z.is_obj(p as int)
+            &&& z.objs[p as int].kind == Kind::Instance
+            &&& z.objs[p as int].phase == Phase::Live
+        },
+{
+    parent_is_live(s, k);
+    if z.objs[k].parent is Some {
+        let p = z.objs[k].parent->Some_0 as int;
+        if k != o {
+            assert(s.objs[k].parent == z.objs[k].parent);
+            if p == o {
+                assert(z.is_child(k, o));
+            }
+        }
+    }
+}
+
 proof fn change_keeps_parents(s: State, z: State, t: int, o: int, pinned: bool)
     requires
         inv(s),
@@ -241,6 +268,9 @@ proof fn change_keeps_parents(s: State, z: State, t: int, o: int, pinned: bool)
     ensures
         parents_live(z),
 {
+    hide(inv);
+    hide(object_change);
+    reveal(parents_live);
     assert forall|k: int| z.is_obj(k) implies ((#[trigger] z.objs[k]).parent matches Some(p) ==> {
         &&& z.objs[k].kind == Kind::Session
         &&& z.objs[k].phase != Phase::Free
@@ -248,18 +278,8 @@ proof fn change_keeps_parents(s: State, z: State, t: int, o: int, pinned: bool)
         &&& z.objs[p as int].kind == Kind::Instance
         &&& z.objs[p as int].phase == Phase::Live
     }) by {
-        parent_is_live(s, k);
-        if z.objs[k].parent is Some {
-            let p = z.objs[k].parent->Some_0 as int;
-            if k != o {
-                assert(s.objs[k].parent == z.objs[k].parent);
-                if p == o {
-                    assert(z.is_child(k, o));
-                }
-            }
-        }
+        change_keeps_parent(s, z, t, o, pinned, k);
     }
-    reveal(parents_live);
 }
 
 proof fn change_keeps_privacy(s: State, z: State, t: int, o: int, pinned: bool)
@@ -340,7 +360,7 @@ pub proof fn step_keeps_inv(s: State, e: Event, out: Out, z: State)
 }
 
 /// `parents_live` for one object. Revealing it all makes the proofs below slow.
-proof fn parent_is_live(s: State, k: int)
+pub proof fn parent_is_live(s: State, k: int)
     requires
         inv(s),
         s.is_obj(k),

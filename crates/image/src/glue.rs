@@ -4,8 +4,9 @@ use core::cell::UnsafeCell;
 
 use spin::mutex::SpinMutex;
 use verusty_adapter::config::PAGE_WORDS;
-use verusty_adapter::machine::{Adapter, Glue};
+use verusty_adapter::machine::Glue;
 use verusty_adapter::window::{Window, WINDOW};
+use verusty_manager::spmc::Spmc;
 use verusty_space::hardware::Hardware;
 use verusty_space::spaces::{asid_of, Spaces, SECURE_PAGES};
 use verusty_space::user::LOG_BYTES;
@@ -15,7 +16,7 @@ use crate::{arch, programs};
 
 /// All that the kernel knows, for one core at a time. A core holds the lock for a whole step, but not while S-EL0 runs.
 /// Exceptions are masked, so it cannot be interrupted and wait for itself. After a panic in a step the lock stays closed.
-pub static KERNEL: SpinMutex<Adapter> = SpinMutex::new(Adapter::empty());
+pub static KERNEL: SpinMutex<Spmc> = SpinMutex::new(Spmc::empty());
 
 /// The words of messages, in memory of Linux.
 pub struct Messages;

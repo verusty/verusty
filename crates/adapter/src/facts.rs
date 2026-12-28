@@ -112,7 +112,7 @@ pub proof fn memory_in_use_stays(a: Kernel, core: usize, x: [u64; 8], f: Frame, 
     }
 }
 
-proof fn pinned_is_registered(a: Kernel, o: int)
+pub proof fn pinned_is_registered(a: Kernel, o: int)
     requires
         between_steps(a),
         0 <= o < MEMORIES,
@@ -392,7 +392,7 @@ pub proof fn trap_writes_only_its_message(
 }
 
 /// A thread at S-EL0 has a call.
-proof fn running_call(a: Kernel, core: usize) -> (u: int)
+pub proof fn running_call(a: Kernel, core: usize) -> (u: int)
     requires
         between_steps(a),
         in_user(a, core),
@@ -528,7 +528,7 @@ pub proof fn one_way_out_of_a_new_call(
     new_call_says_only(a, core, x, q, pages, f, z, m, next, spaces)
 }
 
-proof fn new_call_says_only(
+pub proof fn new_call_says_only(
     a: Kernel,
     core: usize,
     x: [u64; 8],

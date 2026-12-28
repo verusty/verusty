@@ -1,7 +1,7 @@
 # What is proven: an introduction
 
-A guided tour of the proofs, for readers who know Rust but not Verus. It goes through `crates/core` slowly, and then shows what the others add: [`space` and `calls`](#what-a-ta-can-reach) for trusted applications (TAs), and [`adapter`](#what-linux-sends) for Linux.
-[THREADS.md](THREADS.md), [TA.md](TA.md) and [ADAPTER.md](ADAPTER.md) describe the designs and list the theorems. [TRUSTED.md](TRUSTED.md) lists what the proofs take for granted. In doubt, the source decides.
+A guided tour of the proofs, for readers who know Rust but not Verus. It goes through `crates/core` slowly, and then shows what the others add: [`space` and `calls`](#what-a-ta-can-reach) for trusted applications (TAs), [`adapter`](#what-linux-sends) for Linux, and [`manager`](#shared-memory-by-ff-a) for FF-A.
+[THREADS.md](THREADS.md), [TA.md](TA.md), [ADAPTER.md](ADAPTER.md) and [FFA.md](FFA.md) describe the designs and list the theorems. [TRUSTED.md](TRUSTED.md) lists what the proofs take for granted. In doubt, the source decides.
 
 In short: **the code that keeps track of calls does only what a model allows, and in that model nothing is released while a call holds it, whatever Linux
 does and in whatever order. A TA reaches only its own memory and what a call shares with it. The code that answers Linux touches only normal memory, writes only its answer, and gives memory back only when no call holds it.** All this rests on the assumptions in TRUSTED.md.
@@ -189,6 +189,26 @@ through that table, that every address there leads to the page shown, or nowhere
 **Where the proof ends.** Rust code that is not verified copies the words and executes the instructions for the TLB. The traits `Glue` and `Hardware` state what it has to do, and we assume that it does.
 For `Glue`, [`example.rs`](../crates/adapter/src/example.rs) is a verified implementation, with memory that can hold anything. It shows that the assumption does not contradict itself.
 
+## Shared memory by FF-A
+
+With Arm's FF-A, Linux does not name memory by address. It shares pages with a *partition manager*, gets a handle, and puts the handle into its messages. Without a hypervisor in the secure world Verusty is that manager itself, in [`crates/manager`](../crates/manager/src).
+
+**The definition** is one table, `row_of` and `managed` in [`table.rs`](../crates/manager/src/table.rs): for each content of the registers, what happens and what the answer is. The contract of `Spmc::call` promises it for all registers.
+
+**The old proofs stay.** A message by FF-A is three steps: get the memory that it names, the same step as by SMC, give back what no call uses. So everything said above about that step still holds, and only the first and the last part are new.
+
+| Theorem | In words |
+|---|---|
+| `manager_keeps_its_promise` | Whatever Linux asks of the manager, the memory that a call uses stays with the call. To take it back is refused |
+| `mapped_is_held` | Each page of Linux that a TA can reach belongs to a share that a call uses |
+| `idle_holds_nothing` | After the end of a call we keep only memory that another open call uses |
+| `one_range_always_succeeds` | The kind of share that Linux's driver needs for its own messages succeeds in every state, whatever a client has done |
+| `answer_says_only_this` | All eight registers that Linux gets are those of one answer from a short list |
+
+**What the manager promises to the rest** is one trait, `Manager` in [`promise.rs`](../crates/adapter/src/promise.rs). Later another program at S-EL2 can take its place. The trait is then what we assume about that program.
+
+[FFA.md](FFA.md#8-the-theorems) has the others, each with what it does *not* say.
+
 ## What is not proven
 
 - **That a TA can keep a secret.** Parts of it are proven, see above. The whole [security goal](SCOPE.md#security-goal) compares two executions with different secrets, and nobody has done that yet.
@@ -198,7 +218,7 @@ For `Glue`, [`example.rs`](../crates/adapter/src/example.rs) is a verified imple
 - **What is in memory.** The models know who may use a page and when it was cleared or filled, not what a TA writes there. Saved registers are in the model.
 - **The way into and out of a TA.** The assembly that loads and saves registers is trusted, and so is the code that clears, copies and flushes.
 - **Several real cores.** `route.rs` proves this for a small trial: two cores, two threads, and a lock that gives up when it is taken. The lock in the boot image is another one, from the crate `spin`, and is trusted.
-- **The boot image.** `crates/image` is ordinary, tested code, and it has to keep the promises listed in [TRUSTED.md](TRUSTED.md). See [BOOT.md](BOOT.md) and [TESTING.md](TESTING.md).
+- **The boot image.** `crates/image`, with the loop that receives messages by FF-A, is ordinary, tested code, and it has to keep the promises listed in [TRUSTED.md](TRUSTED.md). See [BOOT.md](BOOT.md) and [TESTING.md](TESTING.md).
 
 [THREADS.md](THREADS.md#what-is-not-proven) has the details, and what must be done for real cores.
 
@@ -210,16 +230,17 @@ Verus checks proofs, not whether the statements say the right thing. We did thre
   suspended call is recorded with the reason that it stated. Both are fixed and are theorems now.
   For the adapter, one found that nothing kept the contract of `Glue` from contradicting itself, and that a new kernel after a kexec could be refused. Both are fixed.
   For TAs, one found seven statements that said too little. For example, a kernel that wiped the TA after each call would have met them all. All seven are stronger now.
+  For FF-A, one planted four bugs that the proofs let pass: a manager that refuses every good share, one that gives a handle twice, and an endpoint that never fetches the memory of a parameter, or takes the wrong word for its handle. The tests noticed them all. Now the proofs refuse them too.
 - **113 planted bugs in the core**, one at a time in a copy: in the code, in the model and in the trial with the lock. For example, a resume of a running thread, a forgotten pin, or
   a release while others use the object. Verification failed for each. This shows that contracts, invariant and theorems notice such mistakes, not that they notice all. The script for this is not in the repository yet.
-- **Tests of the compiled code**, among them a million random hostile events for the core, and in QEMU 68 tests that send malformed calls, some while a second core rewrites the message, and 25 cases of a client in Linux.
+- **Tests of the compiled code**, among them a million random hostile events for the core, and in QEMU 71 tests by SMC and 55 by FF-A that send malformed calls, some while a second core rewrites the message, and 25 and 26 cases of a client in Linux.
 
 No human expert has reviewed the statements yet. If you read them and find one that says too little, please open an issue.
 
 ## Checking it yourself
 
     scripts/install-verus.sh     # once: the pinned Verus
-    scripts/verify.sh            # about five minutes, with less than 5 GB of memory
+    scripts/verify.sh            # three to four minutes, with about 4 GB of memory
 
-The script first searches the source for ways around the proof, such as `assume`. It verifies the core together with `vstd`, and then all four crates twice with Verus' own ban on such escapes: for the host and
+The script first searches the source for ways around the proof, such as `assume`. It verifies the core together with `vstd`, and then all five crates twice with Verus' own ban on such escapes: for the host and
 for the bare-metal target. Then it runs the tests. To see a proof fail, change a line in `thread.rs`, for instance let `Exit` ignore what the thread holds, and run it again.

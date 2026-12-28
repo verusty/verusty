@@ -8,12 +8,14 @@
 //!   preserves. Linux keeps user state in them during a call.
 //! - the timers, the pointer authentication keys and some other system registers: see arch.rs.
 //!
+//! With FF-A x0 to x7 hold results, and x8 to x17 are preserved, since all answers are 32-bit ones.
+//!
 //! x1 to x3 may change. TF-A hands them and x0 on from BL32 in full, so an old value of the secure
 //! world there is a leak. Of OP-TEE's changes only addresses in secure memory are judged, the rest is
 //! recorded. Verusty sets every register without a meaning to zero, so there any other bit is an error.
 use crate::arch::{self, After, Regs, SYSTEM_NAMES};
 use crate::console::println;
-use crate::tests::{meaningful_results, RPC_COMMAND, RPC_INTERRUPT, STAGE2, VERUSTY};
+use crate::tests::{meaningful_results, FFA, RPC_COMMAND, RPC_INTERRUPT, STAGE2, VERUSTY};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -70,6 +72,10 @@ pub fn leaks(value: u64, known: impl Fn(u32) -> bool) -> bool {
 
 /// Whether TF-A hands this call to BL32. It answers the others itself.
 pub fn reaches_bl32(fid: u64) -> bool {
+    if FFA {
+        // OP-TEE's calls are refused by TF-A then. Those of FF-A are not asked here, see `call_ffa`.
+        return false;
+    }
     let owner = fid >> 24 & 0x3f;
     let fast = fid & 1 << 31 != 0;
     (50..=63).contains(&owner) && !(fast && fid & 0xfe_0000 != 0)
@@ -84,6 +90,44 @@ fn result_registers(fid: u64, w0: u32) -> u32 {
 
 /// Calls `fid` with x1.. from `args`; all other registers hold patterns.
 pub fn call(fid: u64, args: &[u64]) -> Answer {
+    let answer = call_with(fid, args, 4);
+    if VERUSTY && reaches_bl32(fid) {
+        let after = &answer.after;
+        for (n, x) in after.x.iter().enumerate().take(4) {
+            let allowed = if result_registers(fid, after.x[0] as u32) & 1 << n != 0 {
+                0xffff_ffff
+            } else {
+                0
+            };
+            if *x & !allowed != 0 {
+                violation(
+                    fid,
+                    format_args!("leak, x{n} is {x:#x}, more than a result"),
+                );
+            }
+        }
+    }
+    answer
+}
+
+/// The same for a call of FF-A, with x0 to x7. Each of them can come back with 32 bits of a result.
+pub fn call_ffa(x: &[u64; 8]) -> Answer {
+    let answer = call_with(x[0], &x[1..], 8);
+    for (n, x) in answer.after.x.iter().enumerate().take(8) {
+        // TF-A writes its own errors with all bits of the sign.
+        let is_error = *x as i64 == *x as i32 as i64;
+        if VERUSTY && *x >> 32 != 0 && !is_error {
+            violation(
+                answer.before.x[0],
+                format_args!("leak, x{n} is {x:#x}, more than 32 bits"),
+            );
+        }
+    }
+    answer
+}
+
+/// The first `results` registers may come back with something new.
+fn call_with(fid: u64, args: &[u64], results: usize) -> Answer {
     let call = CALLS.fetch_add(1, Relaxed);
     let mut before = Regs::ZERO;
     for (n, x) in before.x.iter_mut().enumerate() {
@@ -113,31 +157,18 @@ pub fn call(fid: u64, args: &[u64]) -> Answer {
     let answer = Answer { before, after };
     let changed = answer.changed();
     CHANGED.fetch_or(changed, Relaxed);
-    for (n, x) in after.x.iter().enumerate().skip(4) {
+    for (n, x) in after.x.iter().enumerate().skip(results) {
         if changed & 1 << n != 0 {
             violation(fid, format_args!("x{n} is {x:#x}"));
         }
     }
-    for (n, x) in after.x.iter().enumerate().take(4) {
+    for (n, x) in after.x.iter().enumerate().take(results) {
         let ours = |half| {
             let mut x = before.x.iter();
             x.any(|&b| b as u32 == half || (b >> 32) as u32 == half)
         };
         if leaks(*x, ours) {
             violation(fid, format_args!("leak, x{n} is {x:#x}, a secure address"));
-        }
-        if VERUSTY && reaches_bl32(fid) {
-            let allowed = if result_registers(fid, after.x[0] as u32) & 1 << n != 0 {
-                0xffff_ffff
-            } else {
-                0
-            };
-            if *x & !allowed != 0 {
-                violation(
-                    fid,
-                    format_args!("leak, x{n} is {x:#x}, more than a result"),
-                );
-            }
         }
     }
     if !sp_kept {

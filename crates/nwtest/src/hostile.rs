@@ -2,6 +2,7 @@
 //! purpose. What Verusty has to answer is said in docs/ADAPTER.md. Where OP-TEE answers something else,
 //! the test names that too, and the run against OP-TEE shows it.
 use crate::console::println;
+use crate::ffa::UNKNOWN_COMMAND;
 use crate::framework::{check, TestError, TestResult};
 use crate::message::*;
 use crate::smc::call;
@@ -101,7 +102,8 @@ pub fn open_session_malformed() -> TestResult {
     let good = Message::open(DEVICE_PTA);
     let bad = Done(BAD_PARAMETERS);
     let not_found = Done(ITEM_NOT_FOUND);
-    for n in [0, 1, 7, 8, 100, 127] {
+    // By FF-A a second message has to fit behind the first one.
+    for n in [0, 1, 7, 8, 100, if FFA { 122 } else { 127 }] {
         let mut m = good;
         m.num_params = n;
         case(
@@ -172,7 +174,7 @@ pub fn open_session_malformed() -> TestResult {
     // Memory that does not exist. Stage 1 refuses to open anyway, and need not look at it.
     for param in [
         [ATTR_RMEM_IN, 0, PAGE, COOKIE],
-        [0x9, SECURE, PAGE, 0],
+        [ATTR_TMEM_IN, SECURE, PAGE, 0],
         [ATTR_PAGE_LIST, SECURE, PAGE, COOKIE],
         [ATTR_PAGE_LIST, LISTS, u64::MAX, COOKIE],
     ] {
@@ -180,7 +182,12 @@ pub fn open_session_malformed() -> TestResult {
         m.num_params = 3;
         m.params[2] = param;
         let name = format_args!("open with bad memory of type {:#x}", param[0]);
-        let want = if STAGE1 { not_found } else { bad };
+        let want = match param[0] {
+            _ if STAGE1 => not_found,
+            // By FF-A Linux's driver names only what it has shared, so there was no room.
+            ATTR_RMEM_IN if FFA => Done(OUT_OF_MEMORY),
+            _ => bad,
+        };
         case(&name, Way::Arg, MESSAGE, &m, want, Is(bad))?;
     }
     Ok(())
@@ -220,7 +227,7 @@ pub fn unknown_commands() -> TestResult {
         for way in [Way::Arg, Way::RpcArg] {
             let name = format_args!("command {cmd:#x}");
             let m = Message::new(cmd, &[]);
-            case(&name, way, MESSAGE, &m, Refused(EBADCMD), Same)?;
+            case(&name, way, MESSAGE, &m, UNKNOWN_COMMAND, Same)?;
         }
     }
     // Notifications and protected memory. OP-TEE has some of them, and they change its state.
@@ -228,7 +235,7 @@ pub fn unknown_commands() -> TestResult {
         for cmd in 6..12 {
             let name = format_args!("command {cmd}");
             let m = Message::new(cmd, &[]);
-            case(&name, Way::Arg, MESSAGE, &m, Refused(EBADCMD), Same)?;
+            case(&name, Way::Arg, MESSAGE, &m, UNKNOWN_COMMAND, Same)?;
         }
     }
     Ok(())
@@ -814,7 +821,7 @@ pub fn registered_message_place() -> TestResult {
 /// How many registrations there can be. OP-TEE's limit is its heap.
 const ENTRIES: u64 = if VERUSTY { 256 } else { 64 };
 /// Of these, only so many can have more than one page. The others are for messages.
-const LONG_ENTRIES: u64 = ENTRIES - 32;
+const LONG_ENTRIES: u64 = ENTRIES - 40;
 /// The pages of all registrations. Those of one page have `ENTRIES - LONG_ENTRIES` more.
 const POOL: u64 = 16384;
 

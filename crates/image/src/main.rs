@@ -1,7 +1,7 @@
-//! The boot image of Verusty: BL32, at S-EL1, under TF-A's dispatcher for OP-TEE.
+//! The boot image of Verusty: BL32, at S-EL1, under TF-A's dispatcher for OP-TEE or the one for FF-A.
 //!
 //! It starts, adds itself to the device tree, hands its entry points to TF-A, and passes calls to the verified
-//! adapter. docs/BOOT.md describes the start, docs/ADAPTER.md the calls.
+//! code. docs/BOOT.md describes the start, docs/ADAPTER.md the calls by SMC, docs/FFA.md those by FF-A.
 #![no_std]
 #![no_main]
 
@@ -9,6 +9,7 @@ mod arch;
 mod check;
 mod console;
 mod devicetree;
+mod ffa;
 mod glue;
 mod memory;
 mod programs;
@@ -21,8 +22,9 @@ use glue::{Memory, Messages, KERNEL};
 use memory::LowerHalf;
 use verusty_adapter::config::CORES;
 use verusty_adapter::ram::{RamMap, Range};
-use verusty_adapter::step::Next;
 use verusty_adapter::{smc, window};
+use verusty_manager::abi;
+use verusty_manager::spmc::{Spmc, Step};
 use verusty_space::user::Frame;
 
 /// The start needs the most: a debug build has four copies of the whole table of the core on the stack, some 14 KB each.
@@ -90,10 +92,13 @@ global_asm!(
     system_off = sym system_off,
     system_reset = sym system_reset,
     exception = sym exception,
+    ffa_call = sym ffa_call,
+    MSG_WAIT = const ffa::MSG_WAIT,
 );
 
 /// Runs once, on the first core, before the normal world starts. `tree` is the address of the device tree.
-extern "C" fn boot(tree: usize) {
+/// Returns how to go on: 1 for FF-A, where TF-A comes back behind our `smc`, and 0 for the table of entries.
+extern "C" fn boot(tree: usize) -> u64 {
     console::init();
     assert!(arch::bss_is_clear(), ".bss is not clear");
     let level = arch::exception_level();
@@ -113,11 +118,15 @@ extern "C" fn boot(tree: usize) {
     user::announce_demands();
     user::start_core();
 
-    assert!(tree != 0, "TF-A passed no device tree");
+    let ffa = ffa::is_offered();
+    assert!(
+        tree != 0,
+        "TF-A passed no device tree. With spmd on QEMU it needs SPMC_OPTEE=1"
+    );
     let room = tree..tree + devicetree::ROOM;
     // SAFETY: the normal world does not run yet, and TF-A has finished with the tree.
-    let ready = unsafe { lower_half.with_normal(room, |bytes| start_adapter(tree, bytes)) };
-    assert!(ready, "the adapter refuses the normal memory or its tables");
+    let ready = unsafe { lower_half.with_normal(room, |bytes| start_kernel(ffa, tree, bytes)) };
+    assert!(ready, "the kernel refuses the normal memory or its tables");
     use_window();
 
     check::this_core();
@@ -130,14 +139,18 @@ extern "C" fn boot(tree: usize) {
         "{used} bytes of the stack are used"
     );
     println!("verusty: checked: {pages} pages mapped as planned, {used} of {STACK_SIZE} bytes of the stack used");
+    if ffa {
+        ffa::register_other_cores();
+    }
     println!(
         "verusty: core {:#x} ready, handing over to TF-A",
         arch::core_id()
     );
+    ffa as u64
 }
 
-/// Tells the adapter what normal memory is, and Linux where we are. False if the adapter refuses.
-fn start_adapter(tree: usize, bytes: &mut [u8]) -> bool {
+/// Tells the kernel what normal memory is, and Linux where we are. False if the kernel refuses.
+fn start_kernel(ffa: bool, tree: usize, bytes: &mut [u8]) -> bool {
     let mut map = RamMap::new(Range {
         start: memory::SECURE.start,
         end: memory::SECURE.end,
@@ -150,14 +163,15 @@ fn start_adapter(tree: usize, bytes: &mut [u8]) -> bool {
         complete &= map.add(found.start, found.end - found.start);
     });
     assert!(tree_is_normal, "the device tree is not in normal memory");
-    devicetree::announce(bytes, memory::OURS).expect("room in the device tree");
+    devicetree::announce(bytes, memory::OURS, !ffa).expect("room in the device tree");
 
     let mut kernel = KERNEL.lock();
-    let leaf = kernel.window().leaf().as_ptr() as u64;
-    let tables = kernel.spaces_at().as_ptr() as u64;
+    let leaf = kernel.endpoint().window().leaf().as_ptr() as u64;
+    let tables = kernel.endpoint().spaces_at().as_ptr() as u64;
     let image = programs::range();
     complete
-        && kernel.start_all(
+        && kernel.start(
+            ffa,
             map,
             leaf,
             programs::built_in(),
@@ -171,8 +185,8 @@ fn start_adapter(tree: usize, bytes: &mut [u8]) -> bool {
 
 /// Lets this core use the window. Each core has to.
 fn use_window() {
-    let root = KERNEL.lock().window().root().as_ptr();
-    // SAFETY: the tables lie in a static, and only the adapter writes them.
+    let root = KERNEL.lock().endpoint().window().root().as_ptr();
+    // SAFETY: the tables lie in a static, and only verified code writes them.
     unsafe { arch::use_window(root.cast()) };
 }
 
@@ -193,22 +207,42 @@ extern "C" fn yielding_smc(
     x7: u64,
 ) -> Answer {
     let x = [x0, x1, x2, x3, x4, x5, x6, x7];
+    let words = until_linux(|kernel, frame, memory| {
+        kernel.smc(arch::core_number(), x, frame, &mut Messages, memory)
+    });
+    Answer([0, 1, 2, 3].map(|n| words[n] as u32))
+}
+
+/// By FF-A, from one `smc` in entry.S to the next: what TF-A brings, and then the answer, both in x0 to x7. It may be a call of
+/// Linux or a message of TF-A itself.
+extern "C" fn ffa_call(x: &mut [u64; 8]) {
+    let core = arch::core_number();
+    if x[0] as u32 == abi::INTERRUPT {
+        // It has to be taken from the GIC first, or it comes back for ever.
+        arch::report_interrupt();
+    }
+    if ffa::is_core_off(x) {
+        println!("verusty: core {:#x} off", arch::core_id());
+    }
+    *x = until_linux(|kernel, frame, memory| kernel.call(core, *x, frame, &mut Messages, memory));
+}
+
+/// The first step, and then S-EL0 and further steps, until there is something for Linux.
+fn until_linux(first: impl FnOnce(&mut Spmc, &mut Frame, &mut Memory) -> Step) -> [u64; 8] {
     let core = arch::core_number();
     let mut frame = EMPTY;
     let mut memory = Memory::new();
     // The lock is free again at the end of each of these statements, so S-EL0 never runs with it.
-    let mut next = KERNEL
-        .lock()
-        .enter(core, x, &mut frame, &mut Messages, &mut memory);
+    let mut next = first(&mut KERNEL.lock(), &mut frame, &mut memory);
     let mut linux = None;
     loop {
         let ttbr = match next {
-            Next::User { ttbr } => ttbr,
-            Next::Return(words) => {
+            Step::User { ttbr } => ttbr,
+            Step::Return(words) => {
                 if let Some(linux) = linux {
                     user::Linux::load(linux);
                 }
-                return Answer(words);
+                return words;
             }
         };
         let linux = linux.get_or_insert_with(user::Linux::save);

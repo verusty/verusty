@@ -336,9 +336,11 @@ dependencies = [
  "arm-pl011-uart",
  "arm-sysregs",
  "dtoolkit",
+ "smccc",
  "spin",
  "verusty-adapter",
  "verusty-calls",
+ "verusty-manager",
  "verusty-space",
 ]
 
@@ -365,6 +367,17 @@ dependencies = [
 name = "verusty-core"
 version = "0.1.0"
 dependencies = [
+ "vstd",
+]
+
+[[package]]
+name = "verusty-manager"
+version = "0.1.0"
+dependencies = [
+ "verusty-adapter",
+ "verusty-calls",
+ "verusty-core",
+ "verusty-space",
  "vstd",
 ]
 

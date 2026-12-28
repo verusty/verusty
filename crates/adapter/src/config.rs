@@ -9,7 +9,7 @@ pub use verusty_calls::calls::{CORES, MEMORIES, THREADS};
 pub const MOST_PAGES: usize = 16384;
 /// So many registrations, of one page each, always find an entry and room, whatever larger ones there are. Linux's
 /// driver keeps its messages in single pages. If it cannot register one, it may lose a session for good, see ADAPTER.md.
-pub const KEPT: usize = 32;
+pub const KEPT: usize = 40;
 pub const POOL_PAGES: usize = MOST_PAGES + KEPT;
 /// Ranges of normal memory in the device tree.
 pub const RAMS: usize = 8;

@@ -3,6 +3,9 @@
 `crates/adapter` is verified, and decides all that Linux can influence. What a step does is one definition, `step::enters` for a yielding call of Linux and `step::trapped` for a stop of S-EL0, and the code is proven to do it. For a message that needs no TA, `enters` leads to `outcome::does`.
 What a TA is, how it is entered and what it gets is in [TA.md](TA.md), and proven in `crates/calls` and `crates/space`. The adapter uses only their contracts.
 
+Linux reaches us by SMC or, if TF-A has the dispatcher `spmd`, by FF-A. This page is about both, and speaks of SMC where it does not say otherwise. By FF-A the same steps are used, with other shares of memory around them, see "By FF-A" below. The manager of FF-A is `crates/manager`, see [FFA.md](FFA.md).
+Its `Spmc` holds the adapter and is all that the image calls, for both ways.
+
 ## What Linux gets
 
 **Fast calls,** exactly as in `smc::fast_answer`. All 32 bits of the function count, and of each register the low half. What has no meaning in w0 to w3 is 0.
@@ -82,6 +85,25 @@ The glue takes the lock for each step, with interrupts masked. `enter` and `trap
 
 **Between two steps** `between_steps` holds: each call in `Tas` has its thread, suspended or at S-EL0, exactly the memory of its message and parameters is pinned, and the window is closed. The longest step copies 33 pages of a list. If the glue panics, later calls hang.
 
+## By FF-A
+
+Linux registers nothing then. It gives memory to the manager, which gives us a *handle* for it, and messages name handles. So the registry holds what we have from the manager, with the handle in place of the cookie, and only for as long as a call uses it. The two messages to register and unregister get `BAD_PARAMETERS`.
+
+| | What happens, all under one hold of the lock |
+|---|---|
+| `message` | `adopt` the share of the message. `look_ahead`: one copy, only to find the handles in it. `adopt` each of them. Then the step of a `CALL_WITH_REGD_ARG`, with **a second copy**, and only this one counts. If the call is over, `sweep` |
+| `go_on` | The step of a `RETURN_FROM_RPC`. If the call is over, `sweep` |
+| `stopped` | The step of `trap`. If the call is over, `sweep` |
+
+- **`adopt`** does nothing if we have the share. Else it asks the manager (`retrieve`, `more`), copies the addresses and checks each as in the list of a registration. A share that we cannot use, or have no room for, goes back at once, and the step then finds no memory with this name.
+- **`sweep`** ends each registration that no call uses, and only then gives it back (`relinquish`). It needs a thread for this, and the call that has just ended leaves one. The step before has taken the pages out of the space of the TA and flushed them.
+- **Without a free thread** a message gets `ETHREAD_LIMIT` before anything is copied or taken.
+- **If Linux changes the message between the two copies** and names another handle there, the step does not find it, and the client gets `OUT_OF_MEMORY`. That is its own doing.
+- **Room:** a call has at most five shares, that of its message and one for each parameter. So 7 open calls have at most 35, and a message in one page always finds one of the 40 places that are kept for single pages.
+- **The answer** is made of the four words by `tell`: 0, a kind (0 done, 1 RPC, 2 interrupted), and the ticket, or one of two codes, busy and bad parameters.
+
+What the adapter believes of the manager is the trait `Manager`: what we have stays as it is until `relinquish`, and each function does what its contract says. Our own manager is proven to keep this.
+
 ## Registered memory
 
 Linux chooses the cookie, the core the handle. An entry of `Registry` has the index of the core's object, and holds cookie, handle, offset, size, and the page addresses in secure memory.
@@ -90,7 +112,7 @@ Linux chooses the cookie, the core the handle. An entry of `Registry` has the in
 - **Room:** the pages of one registration lie in a row in one pool, in the first gap that is large enough. Many registrations and ends can leave gaps that are too small.
 - **The page list** lies in normal memory. Each of its pages is copied once, as a whole, then checked. The size that Linux gave fixes the number of pages, so a list that runs in a circle ends
   as well, with pages that repeat. The last word, the address of the next page of the list, counts only if pages are missing.
-- **Limits:** 256 registrations, of which 224 may have more than one page, and 16384 pages (64 MB) for all together. 32 entries and 32 more pages are kept for registrations of a single page. The driver registers the memory for its own messages like that of any client, a page at a time, and if it cannot, it loses sessions that it has to close.
+- **Limits:** 256 registrations, of which 216 may have more than one page, and 16384 pages (64 MB) for all together. 40 entries and 40 more pages are kept for registrations of a single page. The driver registers the memory for its own messages like that of any client, a page at a time, and if it cannot, it loses sessions that it has to close.
   So a client with large buffers cannot take the last entry from it. One with many buffers of a single page can, see [TA.md](TA.md), section 6.
 - **Refused:** cookie 0, the cookie of the memory in which the message lies, size 0, any page that is not normal memory or not aligned. One bad page refuses all.
 - **Allowed:** the same memory in two registrations, or twice in one. It belongs to Linux, and we only move bytes.
@@ -99,6 +121,8 @@ Linux chooses the cookie, the core the handle. An entry of `Registry` has the in
   This happens after a **kexec**: with `RPC_ARG` the driver unregisters nothing when it shuts down, and the next kernel often gets the same address. OP-TEE keeps both, and finds the newer one.
 - **A limit:** registrations of an old kernel under other cookies stay, as with OP-TEE. A kexec leaves one or more, and only those whose cookie comes again are replaced. With 256 of them no entry is left. Then the driver still says "initialized", but no client
   can register memory until the next reboot.
+- **A limit: suspended calls of an old kernel stay as well.** We cannot see by SMC that a new kernel has started, and nobody brings the ticket of such a call back. So it keeps its thread, its memory and the TA that it is in, and each new call of that TA waits for ever. We tried it once by hand: the driver of the new kernel starts, and its first client hangs. If calls hold all 8 threads,
+  the probe of the new driver hangs. So end all clients before a kexec, or reset the machine. After clients that have ended, a kexec works. For FF-A see [FFA.md](FFA.md), section 2.
 
 ## Normal memory
 
@@ -126,7 +150,8 @@ that the changed device tree is written back from the caches, since U-Boot start
 ## The files
 
 `smc.rs` has the fast calls, `message.rs` what a message asks for, `asks.rs` what it asks of a TA, `ram.rs` normal memory, `window.rs` the page tables, `registry.rs` the registrations, `machine.rs` the data, copies and what is done with registrations, `serve.rs` the steps.
-Only for proofs: `step.rs` says what a step does, `outcome.rs` what a message without a TA does and what follows, `facts.rs` what follows for steps, `turn.rs` how a call uses the table of the core, and `example.rs` is a verified `Glue` whose memory holds anything, with the loop of the image around `enter` and `trap`.
+For FF-A: `promise.rs` has the trait `Manager`, `lend.rs` has `adopt` and `sweep`, `ffa.rs` the three steps with them, and what a manager needs of the window to copy its own messages.
+Only for proofs: `step.rs` says what a step does, `outcome.rs` what a message without a TA does and what follows, `facts.rs` what follows for steps, `turn.rs` how a call uses the table of the core, and `example.rs` is a verified `Glue` whose memory holds anything, with the loop of the image around `enter` and `trap`, and a `Manager` of two shares. For FF-A, `room.rs` counts the shares of calls, and `held.rs` says what follows for a message and for the memory that we have.
 The proofs assume the contracts of `Glue` and `Hardware`, so a contradiction there, or a promise about what Linux writes, would make them worthless. `example.rs` would then fail. `lib.rs` shows how the image uses the crate.
 
 ## The theorems
@@ -137,6 +162,7 @@ For every value of the registers, of all that is read, and of the frame, on ever
 |---|---|
 | contracts of Adapter::enter and Adapter::trap | They end without a panic, do what `enters` and `trapped` say, and leave the adapter as `between_steps` needs it. What is moved goes through the page that the last `sync` saw in the window, and the next `sync` sees the window closed (`synced`). Each change of the window's entry is seen by a `sync` before the next change and before the end, also if nothing was moved (`in_step`) |
 | contracts of fast_call, read_message and read_asked | The answers are `fast_answer`, `request` and `asks` |
+| contracts of Adapter::message, Adapter::go_on and Adapter::stopped | By FF-A. They end without a panic and do what `messaged`, `resumed_by` and `stopped_by` say: shares come, one step as `enters` or `trapped`, and if the call is over, all shares go that no call uses. What `synced`, `in_step`, `step_keeps` and `moves_nothing` say of a step holds for the whole |
 | contract of image_loop | The loop of the image can always call `enter` and `trap`, whatever S-EL0 does |
 | `other_messages_are_as_before` | A message that needs no TA does what `does` says, whoever is suspended, and changes no call and no thread. Only memory in use gets another answer. So all that is said about `does` below holds for steps |
 | `one_way_out`, `one_way_out_after_a_resume`, `one_way_out_of_a_new_call` | All that Linux gets from a call: one `Released`. Registers and words are a function of it, of our copy of Linux's own message, and of the ticket. The answer of a TA has its result and what it put into its outputs |
@@ -162,13 +188,26 @@ For every value of the registers, of all that is read, and of the frame, on ever
 | `address_is_high_then_low` | How w1 and w2 give an address or a cookie |
 | `good_registration_succeeds` | A free entry, room, and a list as the driver of Linux makes it: `SUCCESS`, with these pages. What a used cookie frees counts |
 | `used_cookie_has_room` | A cookie in use is never refused for want of an entry, nor of room if the new memory is not larger |
-| `single_page_has_room` | Whatever else is registered, a registration of one page finds an entry and room while fewer than 32 of one page are there |
+| `single_page_has_room` | Whatever else is registered, a registration of one page finds an entry and room while fewer than 40 of one page are there |
 | `registered_message_stays_inside` | A message in registered memory ends before that memory does, together with the second one |
 | `good_unregistration_succeeds` | A cookie in use that is not the message's own memory: `SUCCESS` |
 | `registry_is_sound`, `cookie_names_one` | A cookie names one registration |
 | `pieces_are_sound` | No two registrations share a place in the pool |
 | `empty_registry_has_room`, `forgotten_piece_is_free` | There is room for a registration of up to 16384 pages at first, and for what was there once after it is gone |
 | `registration_is_bounded` | What `request` lets through, the registry can hold |
+| `message_is_a_step`, `resume_is_a_step` | By FF-A. The middle of a message is a step as by SMC, from a state in which all theorems about steps hold, and before and after it only shares come and go |
+| `message_touches_only_normal_memory` | Both copies of a message, and all that its step moves, are in normal memory. At most one write, the last, inside the message. New shares are only those that the message names |
+| `message_says_only`, `resume_says_only` | All that Linux hears: nothing, since the TA runs; a code; a result in the header; or one `Released` of this call |
+| `told_is_little`, `told_code_is_little` | As `tell` puts it, that is one of five forms, and the only number in it is a ticket |
+| `refused_message_changes_no_call` | Busy or bad parameters: nothing was written, and no call, thread or session has changed |
+| `message_has_room` | A message in a page of its own, with a free thread: it is read, whatever others share or keep in open calls. It needs a manager that lends this page |
+| `parameter_has_room` | If Linux leaves the message alone between the two copies, the step finds the share that a parameter names, if the manager lends it, with all its pages; or there is no room for so many. For a single page there always is |
+| `few_are_left`, `page_has_room`, `fewer_than_kept` | How that is counted: five for each open call, fewer than 40 with a free thread |
+| `kept_is_used` | After the end of a call we have only shares that an open call uses, for its message or for a parameter |
+| `mapped_is_registered` | Each page of Linux that a space maps, between two steps and so also when shares go back, belongs to a share that we have and a call uses |
+
+**Which way:** all of these hold by SMC, except the last ten rows. By FF-A those about steps, `one_way_out` and its kin, `only_its_message_is_written`, `step_touches_only_normal_memory`, `reply_arrives`, `good_open_is_accepted` and so on, hold for the step in the middle, with the message in the memory of its handle.
+Those about registering, unregistering, and used cookies are for SMC only: `linux_registration_is_read`, `good_registration_succeeds`, `used_cookie_has_room`, `good_unregistration_succeeds`, `others_keep_their_memory` and the like. `memory_in_use_stays` holds by both. For the whole of a call by FF-A, with the registers, see [FFA.md](FFA.md), section 8, and `crates/manager/src/theorems.rs`.
 
 **Not proven:** the glue (`example.rs` shows only that its contract can be met), that the image runs S-EL0 with the root and the frame that it got, the lower half, and the code for the device tree; that there is one adapter, used under the lock with the true core number; that `fast_answer`, `request` and `walk` say what
 OP-TEE's interface and the Arm manual say. The last is for reviews, and for `nwtest` against OP-TEE. `tests/` run the compiled code with malformed messages, with memory that changes under it, and with a TA whose registers are garbage, in any order of steps on six cores.

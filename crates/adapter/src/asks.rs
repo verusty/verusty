@@ -19,6 +19,15 @@ pub ghost enum Asked {
     Call { request: Request, pages: Seq<Seq<u64>> },
 }
 
+/// By FF-A a handle of all ones is NULL.
+pub const NO_MEMORY: u64 = 0xffff_ffff_ffff_ffff;
+
+/// By FF-A a buffer begins at the sum of 48 bits, the offset in the memory of the client, and 16 bits, where that begins in
+/// its first page.
+pub open spec fn split_offset(w: u64) -> int {
+    w % 0x1_0000_0000_0000 + w / 0x1_0000_0000_0000
+}
+
 /// Parameter `i` of a message, from its four words. The error, if there is one.
 pub open spec fn param_of(k: Known, w: Seq<u64>) -> Result<Param, u32> {
     let kind = w[0] % 0x100;
@@ -27,19 +36,23 @@ pub open spec fn param_of(k: Known, w: Seq<u64>) -> Result<Param, u32> {
         Ok(Param::None)
     } else if kind < 4 {
         Ok(Param::Value { a: w[1], b: w[2], input, output })
+    } else if kind < 8 && k.ffa && w[3] == NO_MEMORY {
+        Ok(Param::Null { input, output })
     } else if kind < 8 {
+        let at = if k.ffa { split_offset(w[1]) } else { w[1] as int };
         match named(k.all, w[3]) {
-            None => Err(TEE_ERROR_BAD_PARAMETERS),
+            // By FF-A the manager was asked before. Linux's driver names only what it has shared, so there was no room.
+            None => Err(if k.ffa { TEE_ERROR_OUT_OF_MEMORY } else { TEE_ERROR_BAD_PARAMETERS }),
             Some(o) => {
                 let m = k.all[o]->0;
-                if w[1] + w[2] > m.size {
+                if at + w[2] > m.size {
                     Err(TEE_ERROR_SECURITY)
                 } else {
-                    Ok(Param::Memory { obj: o as usize, offset: (m.offset + w[1]) as u64, size: w[2], input, output })
+                    Ok(Param::Memory { obj: o as usize, offset: (m.offset + at) as u64, size: w[2], input, output })
                 }
             },
         }
-    } else if w[1] == 0 {
+    } else if !k.ffa && w[1] == 0 {
         // NULL, whatever the size says.
         Ok(Param::Null { input, output })
     } else {
@@ -175,10 +188,11 @@ fn is_good_form(words: &[u64; COPY_WORDS]) -> (r: bool)
 }
 
 /// `param_at` for the code.
-fn read_param(registry: &Registry, k: Ghost<Known>, words: &[u64; COPY_WORDS], skip: usize, i: usize) -> (r: Result<Param, u32>)
+fn read_param(registry: &Registry, ffa: bool, k: Ghost<Known>, words: &[u64; COPY_WORDS], skip: usize, i: usize) -> (r: Result<Param, u32>)
     requires
         registry.wf(),
         k@.all == registry@,
+        k@.ffa == ffa,
         k@.sound(),
         skip <= 2,
         i < PARAMS,
@@ -204,12 +218,16 @@ fn read_param(registry: &Registry, k: Ghost<Known>, words: &[u64; COPY_WORDS], s
         return Ok(Param::Value { a, b, input, output });
     }
     if kind >= 8 {
-        return if a == 0 { Ok(Param::Null { input, output }) } else { Err(TEE_ERROR_BAD_PARAMETERS) };
+        return if !ffa && a == 0 { Ok(Param::Null { input, output }) } else { Err(TEE_ERROR_BAD_PARAMETERS) };
     }
+    if ffa && c == NO_MEMORY {
+        return Ok(Param::Null { input, output });
+    }
+    let a = if ffa { a % 0x1_0000_0000_0000 + a / 0x1_0000_0000_0000 } else { a };
     match registry.find(c) {
         None => {
             assert(forall|o: int| !has_cookie(k@.all, o, c));
-            Err(TEE_ERROR_BAD_PARAMETERS)
+            Err(if ffa { TEE_ERROR_OUT_OF_MEMORY } else { TEE_ERROR_BAD_PARAMETERS })
         },
         Some((obj, _)) => {
             proof {
@@ -230,10 +248,11 @@ fn read_param(registry: &Registry, k: Ghost<Known>, words: &[u64; COPY_WORDS], s
 }
 
 /// `asks` for the code. `w` is the part of `words` that was copied.
-pub fn read_asked(registry: &Registry, k: Ghost<Known>, words: &[u64; COPY_WORDS], w: Ghost<Seq<u64>>) -> (r: Result<Request, u32>)
+pub fn read_asked(registry: &Registry, ffa: bool, k: Ghost<Known>, words: &[u64; COPY_WORDS], w: Ghost<Seq<u64>>) -> (r: Result<Request, u32>)
     requires
         registry.wf(),
         k@.all == registry@,
+        k@.ffa == ffa,
         k@.sound(),
         ({
             let cmd = low(w@[0]);
@@ -249,6 +268,7 @@ pub fn read_asked(registry: &Registry, k: Ghost<Known>, words: &[u64; COPY_WORDS
             Err(ret) => asks(k@, w@, Asked::Answer { ret }),
         },
 {
+    hide(param_of);
     proof {
         only_copied_words_ask(k@, words@, w@);
     }
@@ -257,19 +277,19 @@ pub fn read_asked(registry: &Registry, k: Ghost<Known>, words: &[u64; COPY_WORDS
     }
     let cmd = low_half(words[0]);
     let skip = if cmd == CMD_OPEN_SESSION { 2 } else { 0 };
-    let p0 = match read_param(registry, k, words, skip, 0) {
+    let p0 = match read_param(registry, ffa, k, words, skip, 0) {
         Ok(p) => p,
         Err(ret) => return Err(ret),
     };
-    let p1 = match read_param(registry, k, words, skip, 1) {
+    let p1 = match read_param(registry, ffa, k, words, skip, 1) {
         Ok(p) => p,
         Err(ret) => return Err(ret),
     };
-    let p2 = match read_param(registry, k, words, skip, 2) {
+    let p2 = match read_param(registry, ffa, k, words, skip, 2) {
         Ok(p) => p,
         Err(ret) => return Err(ret),
     };
-    let p3 = match read_param(registry, k, words, skip, 3) {
+    let p3 = match read_param(registry, ffa, k, words, skip, 3) {
         Ok(p) => p,
         Err(ret) => return Err(ret),
     };
