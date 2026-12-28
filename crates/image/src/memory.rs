@@ -31,8 +31,8 @@ const CACHED: El1Attributes =
 const NEVER_EXECUTE: El1Attributes = El1Attributes::PXN.union(El1Attributes::UXN);
 const VALID: El1Attributes = El1Attributes::VALID.union(El1Attributes::ACCESSED);
 
-/// Enough for an image across two regions of 2 MB, the UART, and a device tree across two.
-const TABLES_MAX: usize = 9;
+/// Enough for an image across four regions of 2 MB, the UART, and a device tree across two.
+const TABLES_MAX: usize = 11;
 
 #[repr(transparent)]
 pub struct Tables(UnsafeCell<[PageTable<El1Attributes>; TABLES_MAX]>);
@@ -42,6 +42,13 @@ unsafe impl Sync for Tables {}
 
 /// The first table is the root. entry.S puts its address into TTBR0_EL1 on every core.
 pub static TABLES: Tables = Tables(UnsafeCell::new([PageTable::EMPTY; TABLES_MAX]));
+
+/// The entry of the root for the first GB, where all of the kernel lies. Every space of S-EL0 has it as well. It stays as
+/// it is: later changes, for the device tree, are below other entries or in deeper tables.
+pub fn first_entry() -> u64 {
+    // SAFETY: inside the root. Only `LowerHalf` writes there, on the first core, and it has no reference between calls.
+    unsafe { TABLES.0.get().cast::<u64>().read_volatile() }
+}
 
 /// Takes tables from `TABLES`, one after the other.
 struct Pool {

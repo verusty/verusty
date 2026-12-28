@@ -6,7 +6,9 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+verusty-calls.workspace = true
 verusty-core.workspace = true
+verusty-space.workspace = true
 vstd.workspace = true
 
 [package.metadata.verus]
@@ -22,3 +24,5 @@ manual_div_ceil = "allow"
 manual_is_multiple_of = "allow"
 manual_range_contains = "allow"
 question_mark = "allow"
+# Some are only for proofs.
+too_many_arguments = "allow"

@@ -1,13 +1,13 @@
 # What is proven: an introduction
 
-A guided tour of the proofs, for readers who know Rust but not Verus. It goes through `crates/core` slowly, and then shows how [`crates/adapter`](#what-linux-sends) builds on it.
-[THREADS.md](THREADS.md) and [ADAPTER.md](ADAPTER.md) describe the two designs and list every theorem. [TRUSTED.md](TRUSTED.md) lists what the proofs take for granted. In doubt, the source decides.
+A guided tour of the proofs, for readers who know Rust but not Verus. It goes through `crates/core` slowly, and then shows what the others add: [`space` and `calls`](#what-a-ta-can-reach) for trusted applications (TAs), and [`adapter`](#what-linux-sends) for Linux.
+[THREADS.md](THREADS.md), [TA.md](TA.md) and [ADAPTER.md](ADAPTER.md) describe the designs and list the theorems. [TRUSTED.md](TRUSTED.md) lists what the proofs take for granted. In doubt, the source decides.
 
-In two sentences: **the code that keeps track of calls does only what a model allows, and in that model nothing is released while a call holds it, whatever Linux
-does and in whatever order. The code that answers Linux touches only normal memory, writes only its answer, and gives memory back only when no call holds it.**
+In short: **the code that keeps track of calls does only what a model allows, and in that model nothing is released while a call holds it, whatever Linux
+does and in whatever order. A TA reaches only its own memory and what a call shares with it. The code that answers Linux touches only normal memory, writes only its answer, and gives memory back only when no call holds it.** All this rests on the assumptions in TRUSTED.md.
 
-**This is one part of a TEE, not a verified TEE.** The boot image uses the verified code to talk to Linux, but there are no trusted applications (TAs) yet that it could protect,
-and no call stops in the middle. We proved this part first because the rest is built on it.
+**This is one part of a TEE, not a verified TEE.** There is one built-in TA for tests, with a service that will later hold keys. No other TA can be loaded, and there is no crypto and no storage. That a TA can keep a secret is
+a [goal](SCOPE.md#security-goal), and not proven as a whole.
 
 ## The problem
 
@@ -148,12 +148,30 @@ The theorems behind each answer are listed in [THREADS.md](THREADS.md#the-theore
 | Does anything leak? | A free slot holds nothing. An object that is being made or closed always has a thread that holds it, and a live TA has such a thread or a session. If Linux never resumes that thread, the object stays |
 | Does it do anything useful? | Events that make sense are not refused, and four complete runs are proven to work |
 
+## What a TA can reach
+
+[`crates/space`](../crates/space/src) writes the page tables of TAs and hands out secure memory. [`crates/calls`](../crates/calls/src) decides who gets into the TA, and keeps its registers. Again there is a model, in
+`world.rs` and `rules.rs`, and code that is proven to follow it. The model has a walk through the tables, and a TLB that may remember any old entry until it is flushed.
+
+| Theorem | In words |
+|---|---|
+| `space_reaches_only_its_own` | A TA reaches its program, its own pages, and pages of Linux that are shared with it now. Nothing else, with whatever address it tries |
+| `old_entries_are_gone` | That is also true for what the TLB still remembers, after any step |
+| `cleared_when_freed` | A page that a TA loses is cleared in the same step |
+| `registers_come_back` | A TA that was interrupted goes on with the registers with which it stopped |
+| `one_way_out` | What Linux gets in registers and in its message is one function of a short list: interrupted, please wait, please wake, or the answer |
+
+**The last one matters most for later.** To prove that no secret leaves, one has to know all the ways out. What a TA itself writes to shared memory is another way, and the TA's own affair.
+
+[TA.md](TA.md#8-the-theorems) has the others, each with what it does *not* say.
+
 ## What Linux sends
 
 [`crates/adapter`](../crates/adapter/src) answers the calls of Linux's driver. Its proof has the same form: a definition of what may happen, code that is proven to follow it, and theorems about the definition.
 
-**The definition** is `does` in [`outcome.rs`](../crates/adapter/src/outcome.rs): `does(k, core, x, z, m, r)` says that a call on `core` with registers `x` may lead from what we know, `k`, to `z`, give the answer `r`,
-and move exactly the words `m` between us and Linux, in this order. The contract of `Adapter::call` promises it **for all registers, whatever the memory of Linux holds.**
+**The definition** is in [`step.rs`](../crates/adapter/src/step.rs), for the two ways into the kernel: `enters` for a call of Linux, and `trapped` for a TA that stops. Each says which new state, which answer, and which words
+moved between us and Linux are allowed. The contracts of `Adapter::enter` and `Adapter::trap` promise it **for all registers, whatever the memory of Linux holds.** Messages that are not for a TA, such as registering memory, are defined by `does` in
+[`outcome.rs`](../crates/adapter/src/outcome.rs).
 
 **Linux can change its memory while we look at it.** So the function that reads promises nothing about what it returns, not even that two reads of one place agree. The adapter copies a message once, and decides from the copy.
 
@@ -161,23 +179,24 @@ and move exactly the words `m` between us and Linux, in this order. The contract
 
 | Theorem | In words |
 |---|---|
-| `only_normal_memory_is_touched` | Whatever address Linux passes, no byte outside of normal memory is read or written |
-| `only_the_answer_is_written` | An accepted call writes three words, into its own message, at the end. A refused one writes nothing |
+| `only_normal_memory_is_touched` | Whatever address Linux passes, the kernel reads and writes no byte outside of normal memory for it |
+| `only_the_answer_is_written` | For messages that are not for a TA: an accepted call writes three words, into its own message, at the end. A refused one writes nothing |
 | `good_registration_succeeds` | A list of pages as the driver makes it is accepted, if there is room. Without this, a program that refuses everything would do |
 
-**How it reaches memory.** Memory of Linux is not mapped, but for one page at a time, in a *window*. Verified code writes the page table for it, and `window_reaches_only_what_is_shown` says, in a model of the processor's walk
+**How it reaches memory.** The kernel sees memory of Linux only one page at a time, in a *window*. (Buffers for a TA are mapped in the TA during its call, not in the kernel.) Verified code writes the page table for it, and `window_reaches_only_what_is_shown` says, in a model of the processor's walk
 through that table, that every address there leads to the page shown, or nowhere.
 
-**Where the proof ends.** Rust code that is not verified copies the words and executes the instructions for the TLB. The trait `Glue` states what it has to do, and we assume that it does.
-[`example.rs`](../crates/adapter/src/example.rs) is a verified implementation, with memory that can hold anything. It shows that the assumption does not contradict itself.
+**Where the proof ends.** Rust code that is not verified copies the words and executes the instructions for the TLB. The traits `Glue` and `Hardware` state what it has to do, and we assume that it does.
+For `Glue`, [`example.rs`](../crates/adapter/src/example.rs) is a verified implementation, with memory that can hold anything. It shows that the assumption does not contradict itself.
 
 ## What is not proven
 
-- **That the kernel uses it well.** It must pin what it touches, and ask before it enters a TA. Without a pin nothing is promised. For registered memory this is proven now, for TAs there is no kernel yet.
-- **That anything ends.** Linux can leave a call suspended for ever. Its slot and all it holds are then lost until the next start, and whoever waits for them waits on. Two calls can also
-  wait for each other for ever; the kernel must avoid that.
+- **That a TA can keep a secret.** Parts of it are proven, see above. The whole [security goal](SCOPE.md#security-goal) compares two executions with different secrets, and nobody has done that yet.
+- **That anything ends.** Linux can leave a call suspended for ever. Its slot and all it holds are then lost until the next start, and whoever waits for them waits on. If it was inside the
+  TA, nobody else gets in. Two calls do not wait for each other, since a call that waits holds nothing of the TA.
 - **That the right process gets the answer.** Linux can resume a call that belongs to another of its processes. The call is safe, but Linux can deliver the result to anyone.
-- **What is in registers and memory.** The model knows who may use something, not what it contains.
+- **What is in memory.** The models know who may use a page and when it was cleared or filled, not what a TA writes there. Saved registers are in the model.
+- **The way into and out of a TA.** The assembly that loads and saves registers is trusted, and so is the code that clears, copies and flushes.
 - **Several real cores.** `route.rs` proves this for a small trial: two cores, two threads, and a lock that gives up when it is taken. The lock in the boot image is another one, from the crate `spin`, and is trusted.
 - **The boot image.** `crates/image` is ordinary, tested code, and it has to keep the promises listed in [TRUSTED.md](TRUSTED.md). See [BOOT.md](BOOT.md) and [TESTING.md](TESTING.md).
 
@@ -190,16 +209,17 @@ Verus checks proofs, not whether the statements say the right thing. We did thre
 - **Independent reviews** by AI agents that had not written the code. For the core, one found that two calls could have been inside one TA, and that nothing said a
   suspended call is recorded with the reason that it stated. Both are fixed and are theorems now.
   For the adapter, one found that nothing kept the contract of `Glue` from contradicting itself, and that a new kernel after a kexec could be refused. Both are fixed.
+  For TAs, one found seven statements that said too little. For example, a kernel that wiped the TA after each call would have met them all. All seven are stronger now.
 - **113 planted bugs in the core**, one at a time in a copy: in the code, in the model and in the trial with the lock. For example, a resume of a running thread, a forgotten pin, or
   a release while others use the object. Verification failed for each. This shows that contracts, invariant and theorems notice such mistakes, not that they notice all. The script for this is not in the repository yet.
-- **Tests of the compiled code**, among them a million random hostile events for the core, and in QEMU 45 tests that send malformed calls, some while a second core rewrites the message.
+- **Tests of the compiled code**, among them a million random hostile events for the core, and in QEMU 68 tests that send malformed calls, some while a second core rewrites the message, and 25 cases of a client in Linux.
 
 No human expert has reviewed the statements yet. If you read them and find one that says too little, please open an issue.
 
 ## Checking it yourself
 
     scripts/install-verus.sh     # once: the pinned Verus
-    scripts/verify.sh            # about two and a half minutes, with less than 5 GB of memory
+    scripts/verify.sh            # about five minutes, with less than 5 GB of memory
 
-The script first searches the source for ways around the proof, such as `assume`. It verifies the core together with `vstd`, and then both crates twice with Verus' own ban on such escapes: for the host and
+The script first searches the source for ways around the proof, such as `assume`. It verifies the core together with `vstd`, and then all four crates twice with Verus' own ban on such escapes: for the host and
 for the bare-metal target. Then it runs the tests. To see a proof fail, change a line in `thread.rs`, for instance let `Exit` ignore what the thread holds, and run it again.

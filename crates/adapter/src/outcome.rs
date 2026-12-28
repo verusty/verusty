@@ -1,7 +1,7 @@
-//! What a yielding call does, from its registers and from what was read: `does`. And what follows from it.
+//! What a message does that is not for a TA, from the registers and from what was read: `does`. And what follows from it.
 //!
-//! `machine::Adapter::call` is proven to do this for all registers, on every core, whatever `Glue::read`
-//! returns. Only specifications and proofs: a normal build sees no more than the names of a few types.
+//! `step::enters` uses this, and says when. Only specifications and proofs: a normal build sees no more than the names
+//! of a few types.
 #[cfg(verus_only)]
 use crate::config::*;
 #[cfg(verus_only)]
@@ -71,7 +71,7 @@ impl Past {
     }
 }
 
-/// What the adapter knows between two calls.
+/// What the adapter knows between two steps.
 pub ghost struct Known {
     pub started: bool,
     pub ram: Ram,
@@ -239,7 +239,7 @@ pub open spec fn listed(ram: Ram, total: int, list: u64, reads: Seq<Moved>) -> L
 /// The request is done, or refused with this result. `lists` is what was read for it.
 pub open spec fn settles(k: Known, own: Option<int>, q: Request, lists: Seq<Moved>, z: Known, ret: u32) -> bool {
     match q {
-        Request::Refuse { .. } => false,
+        Request::Refuse { .. } | Request::ForTa => false,
         Request::Answer { ret: r } => ret == r && lists.len() == 0 && z == k,
         Request::Unregister { cookie } => lists.len() == 0 && match named(k.all, cookie) {
             Some(o) if own != Some(o) => ret == TEE_SUCCESS && z == k.without(o),
@@ -281,35 +281,20 @@ pub open spec fn reads_message(p: Place, m: Seq<Moved>) -> bool {
     &&& m[0].words().len() == copy_words(p.room as int)
 }
 
-/// A call on core `core` with registers `x`, from `k` to `z`. `m` is all that was moved, in this order, and
-/// `r` the answer in w0 to w3.
-pub open spec fn does(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>) -> bool {
-    let function = low(x[0]);
-    if !k.started || !takes_message(function) && function != RETURN_FROM_RPC {
-        r == code(RETURN_UNKNOWN_FUNCTION) && m.len() == 0 && z == k
-    } else if function == RETURN_FROM_RPC {
-        r == code(RETURN_ERESUME) && m.len() == 0 && z == k
-    } else if message_place(k, x) is None {
-        r == code(RETURN_EBADADDR) && m.len() == 0 && z == k
-    } else if core >= CORES {
-        r == code(RETURN_EBUSY) && m.len() == 0 && z == k
-    } else {
-        let p = message_place(k, x)->Some_0;
-        &&& reads_message(p, m)
-        &&& match request_of(k, x, m) {
-            Request::Refuse { code: w0 } => r == code(w0) && m.len() == 1 && z == k,
-            q => {
-                let ret = result_of(m);
-                &&& r == code(RETURN_OK)
-                &&& m.len() >= 2
-                &&& m.last() == (Moved::Write {
-                    page: p.page,
-                    offset: p.offset + 8,
-                    words: answer_words(m[0].words(), ret),
-                })
-                &&& settles(k, own_memory(k, x), q, m.subrange(1, m.len() - 1), z, ret)
-            },
-        }
+/// A message whose place is known, and that is not for a TA, from `k` to `z`. `m` is all that was moved, in this order,
+/// and `r` the answer in w0 to w3.
+pub open spec fn does(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>) -> bool {
+    let p = message_place(k, x)->Some_0;
+    &&& reads_message(p, m)
+    &&& match request_of(k, x, m) {
+        Request::Refuse { code: w0 } => r == code(w0) && m.len() == 1 && z == k,
+        q => {
+            let ret = result_of(m);
+            &&& r == code(RETURN_OK)
+            &&& m.len() >= 2
+            &&& m.last() == (Moved::Write { page: p.page, offset: p.offset + 8, words: answer_words(m[0].words(), ret) })
+            &&& settles(k, own_memory(k, x), q, m.subrange(1, m.len() - 1), z, ret)
+        },
     }
 }
 
@@ -320,9 +305,9 @@ pub open spec fn result_of(m: Seq<Moved>) -> u32 {
 
 /// A call that is not accepted has touched nothing: no byte of normal memory, and no registration. Nor do
 /// w1 to w3 say anything.
-pub proof fn refusal_writes_nothing(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
+pub proof fn refusal_writes_nothing(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
     requires
-        does(k, core, x, z, m, r),
+        does(k, x, z, m, r),
         r[0] != RETURN_OK,
     ensures
         z == k,
@@ -333,16 +318,16 @@ pub proof fn refusal_writes_nothing(k: Known, core: usize, x: [u64; 8], z: Known
 
 /// An accepted call writes once, at its end: three words of the header of its own message. They hold what
 /// Linux had written there, the result, and constants.
-pub proof fn only_the_answer_is_written(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
+pub proof fn only_the_answer_is_written(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
     requires
-        does(k, core, x, z, m, r),
+        does(k, x, z, m, r),
         r[0] == RETURN_OK,
     ensures
         r == code(RETURN_OK),
         m.len() >= 2,
-        message_place(k, x) matches Some(p) && m.last() == (Moved::Write {
-            page: p.page,
-            offset: p.offset + 8,
+        m.last() == (Moved::Write {
+            page: message_place(k, x)->Some_0.page,
+            offset: message_place(k, x)->Some_0.offset + 8,
             words: answer_words(m[0].words(), result_of(m)),
         }),
         forall|i: int| 0 <= i < m.len() - 1 ==> #[trigger] m[i] is Read,
@@ -398,10 +383,11 @@ proof fn listed_reads_the_list(ram: Ram, total: int, list: u64, reads: Seq<Moved
 
 /// Whatever Linux passes and writes: no byte outside of normal memory is read or written, and no access
 /// leaves its page.
-pub proof fn only_normal_memory_is_touched(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>, i: int)
+pub proof fn only_normal_memory_is_touched(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>, i: int)
     requires
         k.sound(),
-        does(k, core, x, z, m, r),
+        message_place(k, x) is Some,
+        does(k, x, z, m, r),
         0 <= i < m.len(),
     ensures
         k.ram.normal(m[i].page()),
@@ -415,7 +401,7 @@ pub proof fn only_normal_memory_is_touched(k: Known, core: usize, x: [u64; 8], z
         place_is_good(k, o, low(x[3]));
     }
     if 0 < i < m.len() - 1 {
-        only_the_answer_is_written(k, core, x, z, m, r);
+        only_the_answer_is_written(k, x, z, m, r);
         let lists = m.subrange(1, m.len() - 1);
         let q = request_of(k, x, m);
         listed_reads_the_list(k.ram, page_count(q->offset, q->size), q->list, lists);
@@ -425,10 +411,10 @@ pub proof fn only_normal_memory_is_touched(k: Known, core: usize, x: [u64; 8], z
 
 /// `SUCCESS` for a registration: it is there, under the cookie that Linux chose, with the range that it gave, and
 /// exactly the pages of the list as it was read. An older one with this cookie is gone, and all others are as before.
-pub proof fn registered_means_done(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>) -> (o: int)
+pub proof fn registered_means_done(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>) -> (o: int)
     requires
         k.sound(),
-        does(k, core, x, z, m, r),
+        does(k, x, z, m, r),
         r[0] == RETURN_OK,
         result_of(m) == TEE_SUCCESS,
         request_of(k, x, m) is Register,
@@ -499,10 +485,10 @@ proof fn complete_list_has_all(ram: Ram, total: int, list: u64, reads: Seq<Moved
 
 /// `SUCCESS` for the end of a registration: it is gone, and it was the one with this cookie. All others stay.
 /// `Adapter::between_calls` adds that then the core has released its object.
-pub proof fn unregistered_means_gone(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
+pub proof fn unregistered_means_gone(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
     requires
         k.sound(),
-        does(k, core, x, z, m, r),
+        does(k, x, z, m, r),
         r[0] == RETURN_OK,
         result_of(m) == TEE_SUCCESS,
         request_of(k, x, m) is Unregister,
@@ -526,9 +512,9 @@ pub proof fn unregistered_means_gone(k: Known, core: usize, x: [u64; 8], z: Know
 /// `SUCCESS` means that memory was registered or unregistered, since we have nothing else to do for Linux. Any other
 /// result means that nothing was added, and all is as before, but for one case: a registration that failed under a
 /// cookie that was in use. Then the old one is gone.
-pub proof fn success_means_done(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
+pub proof fn success_means_done(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
     requires
-        does(k, core, x, z, m, r),
+        does(k, x, z, m, r),
         r[0] == RETURN_OK,
     ensures
         match request_of(k, x, m) {
@@ -574,10 +560,10 @@ pub proof fn success_means_done(k: Known, core: usize, x: [u64; 8], z: Known, m:
 
 /// A registration ends only by a message with its own cookie, which takes it back or registers memory anew. It never
 /// changes, and does not end while the message lies in it.
-pub proof fn others_keep_their_memory(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>, o: int)
+pub proof fn others_keep_their_memory(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>, o: int)
     requires
         k.sound(),
-        does(k, core, x, z, m, r),
+        does(k, x, z, m, r),
         0 <= o < k.all.len(),
         k.all[o] is Some,
         z.all[o] != k.all[o],
@@ -685,12 +671,36 @@ proof fn good_list_is_followed(ram: Ram, memory: spec_fn(u64) -> Seq<u64>, nodes
     }
 }
 
+/// Whatever others have registered, memory of one page gets in as long as fewer than `KEPT` others of one page are there.
+/// So clients with large buffers cannot keep Linux's driver from registering a page for its messages.
+pub proof fn single_page_has_room(k: Known)
+    requires
+        k.all.len() == MEMORIES,
+        k.pieces.len() == MEMORIES,
+        forall|o: int| 0 <= o < MEMORIES ==> (#[trigger] k.all[o] is Some <==> k.pieces[o] is Some),
+        forall|o: int| 0 <= o < MEMORIES ==> (#[trigger] k.pieces[o] matches Some(p) ==> p.len > 0 && 0 <= p.first && p.first + p.len <= end_for(p.len)),
+        longs(k.pieces) <= MEMORIES - KEPT,
+        singles(k.pieces) < KEPT,
+    ensures
+        !k.full(),
+        room_for(k.pieces, 1),
+{
+    all_are_long_or_single(k.pieces);
+    if k.full() {
+        assert forall|o: int| 0 <= o < MEMORIES implies #[trigger] k.pieces[o] is Some by {
+            assert(k.all[o] is Some);
+        }
+        assert(false);
+    }
+    let first = kept_place_is_free(k.pieces);
+    assert(free_at(k.pieces, first, 1));
+}
+
 /// We do not refuse without a reason: with a free entry, room, and a list as the driver of Linux makes it, the memory gets
 /// registered with these pages. The cookie may be in use, as after a kexec. Then the entry and the room of the old
 /// registration count as free, and only a message that lies in it is refused.
 pub proof fn good_registration_succeeds(
     k: Known,
-    core: usize,
     x: [u64; 8],
     z: Known,
     m: Seq<Moved>,
@@ -700,8 +710,7 @@ pub proof fn good_registration_succeeds(
     pages: Seq<u64>,
 )
     requires
-        k.started,
-        does(k, core, x, z, m, r),
+        does(k, x, z, m, r),
         r[0] == RETURN_OK,
         request_of(k, x, m) matches Request::Register { cookie, list, offset, size } && {
             let b = cleared(k, own_memory(k, x), cookie);
@@ -727,8 +736,9 @@ pub proof fn used_cookie_has_room(k: Known, own: Option<int>, cookie: u64, len: 
     requires
         k.sound(),
         named(k.all, cookie) matches Some(o) && own != Some(o) && (k.pieces[o] matches Some(p) && 0 <= p.first && 0 <= len <= p.len
-            && p.first + p.len <= POOL_PAGES),
+            && p.first + p.len <= end_for(p.len)),
         pieces_are_apart(k.pieces),
+        longs(k.pieces) <= MEMORIES - KEPT,
         k.pieces.len() == k.all.len(),
     ensures
         !cleared(k, own, cookie).full(),
@@ -741,9 +751,9 @@ pub proof fn used_cookie_has_room(k: Known, own: Option<int>, cookie: u64, len: 
 }
 
 /// Nor do we keep memory registered that Linux takes back in the right way.
-pub proof fn good_unregistration_succeeds(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
+pub proof fn good_unregistration_succeeds(k: Known, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
     requires
-        does(k, core, x, z, m, r),
+        does(k, x, z, m, r),
         r[0] == RETURN_OK,
         request_of(k, x, m) matches Request::Unregister { cookie } && named(k.all, cookie) is Some && own_memory(k, x) != named(
             k.all,
@@ -752,37 +762,6 @@ pub proof fn good_unregistration_succeeds(k: Known, core: usize, x: [u64; 8], z:
     ensures
         result_of(m) == TEE_SUCCESS,
 {
-}
-
-/// The call with which the driver of Linux looks for devices: a message with the two parameters of a session, in a page
-/// of normal memory. It is answered with `ITEM_NOT_FOUND`, and `session` is 0. So the driver goes on without devices.
-pub proof fn open_session_is_answered(k: Known, core: usize, x: [u64; 8], z: Known, m: Seq<Moved>, r: Seq<u32>)
-    requires
-        k.started,
-        core < CORES,
-        does(k, core, x, z, m, r),
-        low(x[0]) == CALL_WITH_ARG || low(x[0]) == CALL_WITH_RPC_ARG,
-        k.ram.normal(joined(x)),
-        ({
-            let words = m[0].words();
-            &&& low(words[0]) == CMD_OPEN_SESSION
-            &&& high(words[3]) == 2
-            &&& words[4] == ATTR_SESSION
-            &&& words[8] == ATTR_SESSION
-            &&& words[11] == 0
-        }),
-    ensures
-        r == code(RETURN_OK),
-        z == k,
-        m.len() == 2,
-        result_of(m) == TEE_ERROR_ITEM_NOT_FOUND,
-        low(m[1].words()[0]) == 0,
-        low(m[1].words()[2]) == TEE_ORIGIN_TEE,
-{
-    well_formed_open_is_not_found(m[0].words(), PAGE as int, low(x[0]) != CALL_WITH_ARG);
-    let words = m[0].words();
-    assert(low(pair(0, high(words[1]))) == 0);
-    assert(low(pair(TEE_ORIGIN_TEE, high(words[3]))) == TEE_ORIGIN_TEE);
 }
 
 } // verus!

@@ -156,8 +156,19 @@ pub fn lower_half(lent: Range<usize>) -> usize {
     pages
 }
 
+/// Whether S-EL0 could read or write there. Every space of S-EL0 has these tables below its first entry.
+fn user_reaches(at: usize) -> bool {
+    // SAFETY: as in `translate`.
+    unsafe { asm!("at s1e0r, {}", "isb", in(reg) at, options(nostack, preserves_flags)) };
+    let read = !read_par_el1().contains(ParEl1::F);
+    // SAFETY: as in `translate`.
+    unsafe { asm!("at s1e0w, {}", "isb", in(reg) at, options(nostack, preserves_flags)) };
+    read || !read_par_el1().contains(ParEl1::F)
+}
+
 /// Asks the hardware for the same. It may still know an older entry.
 fn compare(at: usize, e: u64) {
+    assert!(!user_reaches(at), "{at:#x}: S-EL0 has rights");
     let (read, write) = (translate(at, false), translate(at, true));
     assert!(read.is_some() == (e & VALID != 0), "{at:#x}: read {read:?}");
     let writable = e & VALID != 0 && e & READ_ONLY == 0;
@@ -174,8 +185,9 @@ fn compare(at: usize, e: u64) {
     }
 }
 
-/// For each core: MMU, caches and the ban on writable code are on.
+/// For each core: MMU, caches and the ban on writable code are on, and that on memory of S-EL0.
 pub fn this_core() {
+    crate::arch::kernel_is_alone();
     let on = read_sctlr_el1();
     for bit in [SctlrEl1::M, SctlrEl1::C, SctlrEl1::I, SctlrEl1::WXN] {
         assert!(on.contains(bit), "SCTLR_EL1 is {on:?}");

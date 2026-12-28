@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The proofs of the core and of the adapter: scan for ways around them, verify, and verify again with Verus'
-# own ban on escapes, for the host and for the target. Then the tests of the compiled code on the host.
+# The proofs of the verified crates: scan for ways around them, verify, and verify again with Verus' own ban on
+# escapes, for the host and for the target. Then the tests of the compiled code on the host.
+# Usage: verify.sh [CRATE...]. Without names all of them, and only this counts as a full check. With one name it is
+# short enough for a machine that others use too. `core` brings the proofs of vstd with it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/env.sh
@@ -9,18 +11,25 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 export CARGO_TERM_COLOR=never
 target=aarch64-unknown-none-softfloat
 
-# The verified crates, each after those that it uses. For each the document with its theorems, how many these are
-# at least, how many items Verus has to verify, and how many tests have to pass. Raise the numbers as the crates
-# grow. Fewer means that something was left out.
-crates=(core adapter)
-declare -A doc=([core]=docs/THREADS.md [adapter]=docs/ADAPTER.md)
-declare -A min_theorems=([core]=40 [adapter]=27)
-declare -A min_verified=([core]=172 [adapter]=218)
-declare -A min_tests=([core]=5 [adapter]=19)
+# The verified crates, each after those that it uses. For each how many items Verus has to verify, and how many tests
+# have to pass. Raise the numbers as the crates grow. Fewer means that something was left out.
+known=(core space calls adapter)
+declare -A min_verified=([core]=172 [space]=141 [calls]=174 [adapter]=311)
+declare -A min_tests=([core]=5 [space]=9 [calls]=4 [adapter]=33)
+# The documents that list theorems, how many these are at least, and the crates where they are.
+documents=(docs/THREADS.md docs/TA.md docs/ADAPTER.md)
+declare -A min_theorems=([docs/THREADS.md]=40 [docs/TA.md]=25 [docs/ADAPTER.md]=41)
+declare -A proven_in=([docs/THREADS.md]="core" [docs/TA.md]="space calls adapter" [docs/ADAPTER.md]="adapter")
+
+crates=("$@")
+[ $# -gt 0 ] || crates=("${known[@]}")
+for crate in "${crates[@]}"; do
+    [ -n "${min_verified[$crate]:-}" ] || { echo "FAIL: no verified crate $crate, only ${known[*]}"; exit 2; }
+done
 
 # $1: a crate. Looks only at the text.
 scan() {
-    local src=crates/$1/src file name names
+    local src=crates/$1/src file name traits
     [ -f "$src/lib.rs" ] || { echo "FAIL: no $src/lib.rs"; exit 1; }
 
     # Anything that Verus would believe without a proof. A line that is only a comment does not count.
@@ -54,17 +63,21 @@ scan() {
         exit 1
     fi
 
-    # A trait function without a body is believed: its contract is an axiom until something implements it. The one trait
-    # is `Glue`. crates/adapter/src/example.rs has to meet its contract, and it contains no lemma.
+    # A trait function without a body is believed: its contract is an axiom until something implements it. So there are
+    # only these three traits, none contains a lemma, and example.rs of the same crate has to meet the contract.
     if ! awk '
     /^[[:space:]]*\/\// { next }
-    /(^|[^a-z_])trait[[:space:]]/ { if (FILENAME !~ /\/machine\.rs$/ || $0 != "pub trait Glue {") { print FILENAME ":" FNR ": " $0; bad = 1 } inside = 1 }
+    /(^|[^a-z_])trait[[:space:]]/ { if ($0 !~ /^pub trait (Glue|Hardware|PageList) \{$/) { print FILENAME ":" FNR ": " $0; bad = 1 } inside = 1 }
     inside && /(^|[^a-z_])(proof|axiom|broadcast)([^a-z_]|$)/ { print FILENAME ":" FNR ": " $0; bad = 1 }
     /^\}/ { inside = 0 }
     END { exit bad }' "$src"/*.rs; then
-        echo "FAIL: $src has a trait other than Glue, or a lemma in it"
+        echo "FAIL: $src has a trait that is not known here, or a lemma in one"
         exit 1
     fi
+    traits=$(sed -nE 's/^pub trait ([A-Za-z]+) .*/\1/p' "$src"/*.rs)
+    for name in $traits; do
+        grep -qE "^impl $name for " "$src/example.rs" || { echo "FAIL: $src/example.rs does not implement $name"; exit 1; }
+    done
 
     # A file that lib.rs does not name is not verified.
     for file in "$src"/*.rs; do
@@ -79,49 +92,59 @@ scan() {
     # Without this line cargo verus skips the whole crate.
     grep -A1 '^\[package.metadata.verus\]$' "crates/$1/Cargo.toml" | grep -qx 'verify = true' \
         || { echo "FAIL: crates/$1 is not marked for verification"; exit 1; }
+}
 
-    # Every theorem that the document names must exist.
-    names=$(sed -n '/^## The theorems/,/^## /p' "${doc[$1]}" | grep '^|' | cut -d'|' -f2 | grep -oE '`[a-z_]+`' | tr -d '`' || true)
-    [ "$(wc -w <<<"$names")" -ge "${min_theorems[$1]}" ] || { echo "FAIL: too few theorems in ${doc[$1]}"; exit 1; }
+# $1: a document. Every theorem that it names must exist, or be a statement that contracts of functions keep.
+theorems() {
+    local doc=$1 sources=() names name crate
+    for crate in ${proven_in[$doc]}; do sources+=("crates/$crate/src"/*.rs); done
+    names=$(sed -nE '/^## ([0-9]+\. )?The theorems/,/^## /p' "$doc" | grep '^|' | cut -d'|' -f2 | grep -oE '`[a-z_]+`' | tr -d '`' || true)
+    [ "$(wc -w <<<"$names")" -ge "${min_theorems[$doc]}" ] || { echo "FAIL: too few theorems in $doc"; exit 1; }
     for name in $names; do
-        grep -qE "^ *pub proof fn $name\(" "$src"/*.rs || { echo "FAIL: ${doc[$1]} names $name, which is not there"; exit 1; }
+        grep -qE "^ *pub (proof|open spec) fn $name\(" "${sources[@]}" || { echo "FAIL: $doc names $name, which is not there"; exit 1; }
     done
 }
 
-# $1: what this run is; $2: the crates that it must verify, in this order; the rest: the command.
+# $1: what this run is; $2: the crate that it must verify; the rest: the command.
 # `touch`, since a cached build verifies nothing.
 run() {
-    local name=$1 list=$2 out counts line crate
+    local name=$1 crate=$2 out count
     shift 2
-    for crate in $list; do touch "crates/$crate/src/lib.rs"; done
-    out=$("$@" 2>&1) || { echo "$out"; echo "FAIL: $name"; exit 1; }
-    # One result for each crate. Before them may come that of vstd, which the last crates do not hide.
-    counts=$(sed -nE 's/^verification results:: ([0-9]+) verified, 0 errors.*/\1/p' <<<"$out" | tail -n "$(wc -w <<<"$list")")
-    line=
-    for crate in $list; do
-        read -r count || count=0
-        if [ "${count:-0}" -lt "${min_verified[$crate]}" ]; then
-            echo "$out"
-            echo "FAIL: $name: only ${count:-0} items of $crate were verified"
-            exit 1
-        fi
-        line+=" $crate $count verified, 0 errors;"
-    done <<<"$counts"
-    echo "$name:${line%;}"
+    touch "crates/$crate/src/lib.rs"
+    out=$("$@" 2>&1) || { echo "$out"; echo "FAIL: $name: $crate"; exit 1; }
+    # The last result is that of the crate. Before it may come that of vstd.
+    count=$(sed -nE 's/^verification results:: ([0-9]+) verified, 0 errors.*/\1/p' <<<"$out" | tail -n 1)
+    if [ "${count:-0}" -lt "${min_verified[$crate]}" ]; then
+        echo "$out"
+        echo "FAIL: $name: only ${count:-0} items of $crate were verified, not ${min_verified[$crate]}"
+        exit 1
+    fi
+    echo "$name: $crate $count verified, 0 errors"
 }
 
 for crate in "${crates[@]}"; do scan "$crate"; done
 echo "scan: no escapes in ${crates[*]}"
+# A document counts when all crates that it speaks of are checked.
+for doc in "${documents[@]}"; do
+    complete=1
+    for crate in ${proven_in[$doc]}; do [[ " ${crates[*]} " == *" $crate "* ]] || complete=0; done
+    if [ $complete = 1 ]; then
+        theorems "$doc"
+        echo "theorems of $doc: all there"
+    fi
+done
 
-all=${crates[*]}
-packages=("${crates[@]/#/--package=verusty-}")
-# Here only vstd counts, on which both crates rest. The next run is stricter for the crates themselves. Cargo keeps
-# the result for vstd, so it is verified once in each target folder.
-run "verify, with vstd" core cargo verus verify --package=verusty-core --locked
-# The ban cannot be applied to vstd, so `focus` leaves vstd out.
-run "verify --no-cheating" "$all" cargo verus focus "${packages[@]}" --locked -- --no-cheating
-# The kernel is built for this target, and usize or a condition could differ.
-run "verify --no-cheating, $target" "$all" cargo verus focus "${packages[@]}" --locked --target "$target" -- --no-cheating
+for crate in "${crates[@]}"; do
+    if [ "$crate" = core ]; then
+        # Here only vstd counts, on which all crates rest. The next run is stricter for the crate itself. Cargo keeps
+        # the result for vstd, so it is verified once in each target folder.
+        run "verify, with vstd" core cargo verus verify --package=verusty-core --locked
+    fi
+    # The ban cannot be applied to vstd, so `focus` leaves vstd out.
+    run "verify --no-cheating" "$crate" cargo verus focus "--package=verusty-$crate" --locked -- --no-cheating
+    # The kernel is built for this target, and usize or a condition could differ.
+    run "verify --no-cheating, $target" "$crate" cargo verus focus "--package=verusty-$crate" --locked --target "$target" -- --no-cheating
+done
 
 for profile in "" --release; do
     for crate in "${crates[@]}"; do
@@ -136,4 +159,8 @@ for profile in "" --release; do
         echo "tests of $crate ${profile:-(debug)}: $(grep 'test result' <<<"$out" | grep -oE '[0-9]+ passed; [0-9]+ failed' | grep -v '^0 passed; 0' | paste -sd, | sed 's/,/, /g')"
     done
 done
-echo "ALL PROOFS CHECKED"
+if [ "${crates[*]}" = "${known[*]}" ]; then
+    echo "ALL PROOFS CHECKED"
+else
+    echo "CHECKED: ${crates[*]}. A full check has no names."
+fi

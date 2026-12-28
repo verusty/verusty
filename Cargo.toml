@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/adapter", "crates/image", "crates/nwtest"]
+members = ["crates/core", "crates/space", "crates/calls", "crates/adapter", "crates/image", "crates/user", "crates/nwtest"]
 # The others are bare-metal only, so host commands skip them by default.
-default-members = ["crates/core", "crates/adapter"]
+default-members = ["crates/core", "crates/space", "crates/calls", "crates/adapter"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 verusty-adapter = { path = "crates/adapter" }
+verusty-calls = { path = "crates/calls" }
+verusty-space = { path = "crates/space" }
 verusty-core = { path = "crates/core" }
 vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
 aarch64-paging = { version = "=0.12.3", default-features = false }

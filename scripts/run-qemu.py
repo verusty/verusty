@@ -4,7 +4,9 @@
   run-qemu.py ELF                Verusty, from its ELF file
   run-qemu.py ELF --rebind       the same, and then takes Linux's driver away from us and gives it back, many times
   run-qemu.py ELF --power-cycle  the same with two cores, each off and on, a reboot and a power-off
-  run-qemu.py --optee            the OP-TEE of the pinned boot images, as a control
+  run-qemu.py ELF --client       client/client.c, a client of libteec, runs all its cases against the test TA
+  run-qemu.py ELF --measure      it measures the way from the TA to the service, with one instruction for each ns
+  run-qemu.py --optee            the OP-TEE of the pinned boot images, as a control. Also with --client
   run-qemu.py ELF --bl33 FILE    another program in place of U-Boot and Linux
   run-qemu.py --self-test        checks how this script judges the consoles; needs no QEMU
 
@@ -18,6 +20,7 @@ run only guests that you trust.
 
 import argparse
 import ctypes
+import gzip
 import os
 import pathlib
 import re
@@ -35,7 +38,8 @@ sys.dont_write_bytecode = True  # no __pycache__ in the source tree
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import mkimage  # noqa: E402
 
-MACHINE = "virt,acpi=off,secure=on,mte=off,gic-version=3,virtualization=false"
+REPO = pathlib.Path(__file__).resolve().parent.parent
+MACHINE = "virt,acpi=off,secure=on,mte=off,gic-version=3,virtualization="
 KERNEL_ADDRESS = 0x42200000
 RAMDISK_ADDRESS = 0x45000000
 CONSOLES = ("normal", "secure")
@@ -65,13 +69,13 @@ CHECKED = "verusty: checked: "
 START = re.compile(rb"Verusty \d|OP-TEE version:")
 
 # Unbinds Linux's driver and binds it again. Each time it registers memory and has to unregister it. If one of these
-# registrations stayed, a later one would be refused: for its cookie, which Linux uses again, or because all 64 are in
-# use. The driver says "initialized" even then, since it takes any failure to open its first session as "no such TA".
+# registrations stayed, a later one would be refused: for its cookie, which Linux uses again, or because all 256 are
+# in use. The driver says "initialized" even then, since it takes any failure to open its first session as "no such TA".
 # So each time a client of libteec opens a session, for which memory is registered as well. It has to hear from us
 # (origin 3) that there is no such TA. An unbind waits until nobody uses /dev/teepriv0, so tee-supplicant has to go
 # first. Of the kernel's messages only warnings and errors are shown meanwhile, so that many "initialized driver" do
 # not look like boots.
-REBINDS = 70
+REBINDS = 260
 REBIND = (f"dmesg -n 5; killall -q tee-supplicant; cd /sys/bus/platform/drivers/optee; n=0; for i in $(seq {REBINDS}); do "
           "echo firmware:optee > unbind && [ ! -e /dev/tee0 ] && echo firmware:optee > bind && "
           "optee_example_hello_world 2>&1 | grep -q 'failed with code 0xffff0008 origin 0x3$' && n=$((n+1)); done; "
@@ -99,7 +103,7 @@ POWER_CYCLE_INPUTS = [
 ]
 # All that Verusty may say meanwhile, in this order.
 BOOT = [r"Verusty \d+\.\d+\.\d+, (debug|release) build",
-        CHECKED + r"\d+ pages mapped as planned, \d+ of 32768 bytes of the stack used",
+        CHECKED + r"\d+ pages mapped as planned, \d+ of 98304 bytes of the stack used",
         "verusty: core 0x0 ready, handing over to TF-A",
         "verusty: core 0x1 on, number 1"]
 POWER_CYCLE_REPORT = [
@@ -112,6 +116,29 @@ POWER_CYCLE_REPORT = [
     *BOOT,
     "verusty: system off",
 ]
+
+
+# The client. The shell echoes the command, so that must not look like an answer. Only warnings of the kernel are
+# shown, so that they do not get in between.
+CLIENT = "dmesg -n 5; verusty-client {}"
+CLIENT_END = "client: end "
+# The cases in client/client.c, in their order. Kept here as well, so that one which disappears is noticed.
+CLIENT_CASES = """
+    open_close unknown_ta values wrong_command many_sessions temporary_memory registered_memory one_buffer_twice
+    empty_memory short_buffer large_memory moving_client two_clients more_clients_than_threads killed_client
+""".split()
+# Those that need the test TA of Verusty. The first one comes before all others.
+CLIENT_CASES_FIRST = ["no_more_buffers"]
+CLIENT_CASES_OURS = """
+    describe session_word refused_open echo bad_system_calls crashes crash_beside_others crash_under_load
+""".split()
+MEASURED = ["empty system call", "service, 0 bytes", "service, 64 bytes", "service, 4096 bytes"]
+EL2 = "CPU: All CPU(s) started at EL2"
+
+
+def client_cases(kind):
+    ours = kind == "verusty"
+    return [*CLIENT_CASES_FIRST * ours, *CLIENT_CASES, *CLIENT_CASES_OURS * ours, "vector_registers"]
 
 
 def console_text(value):
@@ -134,6 +161,15 @@ def parse_args():
                         help="with two cores: switch each off and on, reboot, and power off. QEMU has to end by "
                         "itself, and Verusty must report exactly these events. The driver is unbound and bound as with "
                         "--rebind: on each core alone, and with both after the reboot. Implies --dirty")
+    parser.add_argument("--client", action="store_true",
+                        help="build client/client.c, put it into the guest and run all its cases. Needs a cross "
+                        "compiler, $VERUSTY_CC or aarch64-linux-gnu-gcc")
+    parser.add_argument("--case", action="append", default=[], choices=CLIENT_CASES_FIRST + CLIENT_CASES + CLIENT_CASES_OURS, metavar="NAME",
+                        help="with --client: only this case; may be repeated")
+    parser.add_argument("--measure", action="store_true",
+                        help="as --client, but only measure system calls and the service, twice, on one core. QEMU counts "
+                        "one ns for each instruction, so this is a lower bound and no time of a real machine")
+    parser.add_argument("--el2", action="store_true", help="a machine with virtualization=true, where Linux runs at EL2")
     parser.add_argument("--dirty", action="store_true",
                         help="fill the memory that Verusty has to clear with 0xff, see mkimage.py")
     parser.add_argument("--timeout", type=float, default=180, metavar="S", help="time limit in seconds (default 180)")
@@ -152,6 +188,13 @@ def parse_args():
     parser.add_argument("--logs", metavar="FOLDER", help="keep both consoles and QEMU's messages there")
     parser.add_argument("--show", action="store_true", help="copy the normal console to the terminal")
     args = parser.parse_args()
+    args.kind = "optee" if args.optee else "verusty"
+    if args.client or args.measure:
+        if args.bl33 or args.inputs or args.expect or args.power_cycle or args.rebind or args.client == args.measure:
+            parser.error("--client and --measure fix program, input and expected texts, and only one of them is possible")
+        if args.measure and (args.optee or args.smp):
+            parser.error("--measure is for Verusty on one core")
+        args.inputs = [("login:", "root"), ("# ", CLIENT.format(" ".join(["measure" if args.measure else args.kind, *args.case])))]
     if args.power_cycle or args.rebind:
         # Not for the control: with it, Linux can wait for more than 30 s in its own shutdown code, and when it
         # unbinds the driver.
@@ -178,6 +221,10 @@ def parse_args():
             args.expect += [("normal", f"Brought up 1 node, {cores}"), ("normal", READY), ("normal", "login:")]
         if args.rebind:
             args.expect.append(("normal", REBOUND))
+        if args.client or args.measure:
+            args.expect.append(("normal", CLIENT_END))
+        if args.el2:
+            args.expect.append(("normal", EL2))
     return args
 
 
@@ -195,6 +242,45 @@ def write_uimage(source, target, name, kind, compression, address):
         file.write(data)
 
 
+def cpio_entry(name, mode, data):
+    """One file of a cpio archive, in the format that Linux wants (newc)."""
+    # Inode, mode, owner, group, links, time, size, device, device of the node, length of the name, checksum.
+    numbers = [1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0]
+    head = b"070701" + b"".join(b"%08x" % n for n in numbers) + name.encode() + b"\0"
+    return head + b"\0" * (-len(head) % 4) + data + b"\0" * (-len(data) % 4)
+
+
+def cpio_file(archive, name):
+    """The content of a file in such an archive."""
+    at = 0
+    while archive[at:at + 6] == b"070701":
+        size, name_length = (int(archive[at + 6 + 8 * n:at + 14 + 8 * n], 16) for n in (6, 11))
+        found = archive[at + 110:at + 110 + name_length - 1].decode()
+        data = (at + 110 + name_length + 3) & ~3
+        if found == name:
+            return archive[data:data + size]
+        at = (data + size + 3) & ~3
+    raise OSError(f"no {name} in the root file system")
+
+
+def add_client(run):
+    """Builds the client against the libteec that is in the guest, and appends a second archive to the root file system.
+    Linux unpacks both, so the pinned image stays as it is."""
+    old = (run / "rootfs.cpio.gz").read_bytes()
+    library = run / "libteec.so.2"
+    library.write_bytes(cpio_file(gzip.decompress(old), "usr/lib/libteec.so.2.0.0"))
+    compiler = os.environ.get("VERUSTY_CC", "aarch64-linux-gnu-gcc")
+    built = subprocess.run([compiler, "-std=gnu17", "-O2", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror",
+                            REPO / "client" / "client.c", library, "-Wl,--allow-shlib-undefined", "-o", run / "client"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if built.returncode:
+        raise OSError(f"the client does not build:\n{built.stdout}")
+    new = cpio_entry("usr/bin/verusty-client", 0o100755, (run / "client").read_bytes()) + cpio_entry("TRAILER!!!", 0, b"")
+    # A new file, since the old one is a link to the pinned image.
+    (run / "rootfs.cpio.gz").unlink()
+    (run / "rootfs.cpio.gz").write_bytes(old + gzip.compress(new, 1))
+
+
 def make_run_folder(run, args):
     replaced = {"bl33.bin"} if args.bl33 else set()
     if args.elf:
@@ -208,6 +294,8 @@ def make_run_folder(run, args):
     if args.bl33:
         shutil.copyfile(args.bl33, run / "bl33.bin")
         return
+    if args.client or args.measure:
+        add_client(run)
     # Made here, since the pinned images hold only the plain files. The addresses are those of OP-TEE's build.
     kernel, ramdisk = 2, 3
     for source, target, name, kind, compression, address in [
@@ -227,7 +315,8 @@ def qemu_command(args):
     return ["qemu-system-aarch64", "-nographic", "-smp", str(args.smp), "-cpu", "max,sme=off,pauth-impdef=on",
             "-d", "unimp", "-semihosting-config", "enable=on,target=native", "-m", "1057", "-bios", "bl1.bin",
             "-initrd", "rootfs.cpio.gz", "-kernel", "Image",
-            "-append", "console=ttyAMA0,38400 keep_bootcon root=/dev/vda2 ", "-machine", MACHINE]
+            "-append", "console=ttyAMA0,38400 keep_bootcon root=/dev/vda2 ",
+            "-machine", MACHINE + ("true" if args.el2 else "false"), *(["-icount", "shift=0"] if args.measure else [])]
 
 
 class Guest:
@@ -317,6 +406,50 @@ def wrong_boots(normal, boots, verusty):
     return None
 
 
+def client_lines(normal):
+    """What the client said. The marker is in no command that we type."""
+    return [line.split("client: ", 1)[1].strip() for line in normal.decode(errors="replace").splitlines() if "client: " in line]
+
+
+def wrong_client(normal, kind, only=()):
+    """What is wrong with the results of the client, or None. Each case has to be there, once and in its order."""
+    lines = [line for line in client_lines(normal) if not line.startswith("note ")]
+    names = [name for name in client_cases(kind) if not only or name in only or name == "vector_registers"]
+    want = [f"begin {kind}", *(rf"case {name} ok \d+\.\d\d s" for name in names), f"end ok={len(names)} failed=0"]
+    for n, pattern in enumerate(want):
+        got = lines[n] if n < len(lines) else "nothing"
+        if not re.fullmatch(pattern, got):
+            return f"line {n + 1} of the client should match {pattern!r}, but is {got!r}"
+    if len(lines) > len(want):
+        return f"the client goes on after its end: {lines[len(want)]!r}"
+    return None
+
+
+def wrong_measurement(normal):
+    """The same for --measure. Both rounds have to agree, and more bytes have to take longer."""
+    lines = client_lines(normal)
+    want = ["begin measure", *(rf"measured {name}: ([1-9]\d*) ns" for name in MEASURED * 2), "end measured"]
+    found = [re.fullmatch(pattern, line) for pattern, line in zip(want, lines)]
+    if len(lines) != len(want) or not all(found):
+        return f"the measurement is not complete: {lines}"
+    ns = [int(match[1]) for match in found[1:-1]]
+    first, second = ns[:len(MEASURED)], ns[len(MEASURED):]
+    if any(abs(a - b) * 50 > a for a, b in zip(first, second)):
+        return f"the two measurements differ by more than 2 percent: {first} and {second}"
+    if first != sorted(first):
+        return f"more work takes less time: {first}"
+    return None
+
+
+def judge_client(guest, args):
+    if not (args.client or args.measure):
+        return None
+    normal = guest.text("normal")
+    for line in client_lines(normal):
+        print(f"client: {line}")
+    return wrong_measurement(normal) if args.measure else wrong_client(normal, args.kind, args.case)
+
+
 def watch(guest, args):
     """None if all went well, else what went wrong."""
     start = time.monotonic()
@@ -374,6 +507,50 @@ def judge_boots(guest, args):
     return problem
 
 
+def self_test_client():
+    """Good and broken results of the client. Returns what was judged wrongly."""
+    bad = []
+    for kind in ("verusty", "optee"):
+        cases = [f"client: case {name} ok 0.12 s" for name in client_cases(kind)]
+        good = ["# dmesg -n 5; verusty-client x", f"client: begin {kind}", *cases, f"client: end ok={len(cases)} failed=0", "# "]
+        noted = good[:3] + ["client: note 3 units"] + good[3:]
+        for name, lines in [("good", good), ("noted", noted)]:
+            if wrong_client("\r\n".join(lines).encode(), kind):
+                bad.append(f"client of {kind}, {name}")
+        broken = [good[:n] + good[n + 1:] for n in range(1, len(good) - 1)]
+        broken += [good[:n] + [good[n]] + good[n:] for n in range(1, len(good) - 1)]
+        broken += [good[:n] + [good[n].replace(" ok ", " failed ")] + good[n + 1:] for n in range(2, len(good) - 2)]
+        broken += [good[:n] + [good[n + 1], good[n]] + good[n + 2:] for n in range(2, len(good) - 3)]
+        broken += [[line.replace("failed=0", "failed=1") for line in good], [line.replace("ok=", "ok=1") for line in good],
+                   [line.replace("begin ", "begin x") for line in good], good + good, []]
+        bad += [f"client of {kind}, broken result {n}" for n, lines in enumerate(broken)
+                if not wrong_client("\r\n".join(lines).encode(), kind)]
+    few = b"client: begin optee\nclient: case values ok 0.12 s\nclient: case vector_registers ok 0.12 s\nclient: end ok=2 failed=0\n"
+    if wrong_client(few, "optee", ["values"]) or not wrong_client(few, "optee") or not wrong_client(few, "optee", ["echo"]):
+        bad.append("only one case")
+    if not wrong_client("\r\n".join(good).encode(), "verusty"):
+        bad.append("the cases for OP-TEE pass for Verusty")
+
+    def measured(first, second):
+        lines = [f"measured {name}: {ns} ns" for name, ns in zip(MEASURED * 2, first + second)]
+        return "\r\n".join(f"client: {line}" for line in ["begin measure", *lines, "end measured"]).encode()
+
+    numbers = [120, 900, 950, 9000]
+    for first, second, good in [
+            (numbers, numbers, True), (numbers, [121, 910, 940, 9100], True), (numbers, [130, 900, 950, 9000], False),
+            (numbers, numbers[:3], False), (numbers, [0, 900, 950, 9000], False), ([950, 900, 960, 9000],) * 2 + (False,)]:
+        if (wrong_measurement(measured(first, second)) is None) != good:
+            bad.append(f"measurement {first}, {second}")
+    if not wrong_measurement(measured(numbers, numbers).replace(b"end measured", b"end failed")):
+        bad.append("a failed measurement")
+
+    content = [("a", b"x" * n) for n in range(5)] + [("usr/b", b"data")]
+    archive = b"".join(cpio_entry(f"{name}{n}", 0o100644, data) for n, (name, data) in enumerate(content))
+    if any(cpio_file(archive, f"{name}{n}") != data for n, (name, data) in enumerate(content)):
+        bad.append("a cpio archive")
+    return bad
+
+
 def self_test():
     """Feeds consoles to the functions that judge them."""
     verusty, optee = b"Verusty 0.1.0, debug build\r\n", b"I/TC: OP-TEE version: 4\r\n"
@@ -401,7 +578,7 @@ def self_test():
             bad.append(text)
 
     version = "Verusty 0.1.0, debug build"
-    checked = CHECKED + "501 pages mapped as planned, 9000 of 32768 bytes of the stack used"
+    checked = CHECKED + "501 pages mapped as planned, 9000 of 98304 bytes of the stack used"
     lines = [{BOOT[0]: version, BOOT[1]: checked}.get(line, line) for line in POWER_CYCLE_REPORT]
     if wrong_report("\r\n".join(lines).encode()):
         bad.append("the good report was refused")
@@ -417,7 +594,10 @@ def self_test():
             bad.append(f"driver {normal}, {boots} boots")
         if not wrong_boots(normal, boots, True) or not wrong_boots(found * (boots + 1) + normal, boots, True):
             bad.append(f"reserved memory {normal}, {boots} boots")
+    bad += self_test_client()
     # The shell echoes what we type, and that must not look like an answer.
+    if any(client_lines(CLIENT.format(kind).encode()) for kind in ("verusty", "optee", "measure")):
+        bad.append("the command of the client looks like its answer")
     typed = [line for _, line in POWER_CYCLE_INPUTS + REBIND_INPUTS]
     bad += [f"{line!r} is its own answer" for line in typed for text, _ in POWER_CYCLE_INPUTS[2:]
             if text.strip() in line and text != "login:"]
@@ -448,7 +628,7 @@ def main():
             print(f"run-qemu: {error}", file=sys.stderr)
             return 2
         try:
-            problem = watch(guest, args) or judge_boots(guest, args)
+            problem = watch(guest, args) or judge_boots(guest, args) or judge_client(guest, args)
         finally:
             guest.kill()
             if args.logs:

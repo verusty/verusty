@@ -9,6 +9,7 @@ mod framework;
 mod hostile;
 mod message;
 mod second_core;
+mod session;
 mod smc;
 mod tests;
 
@@ -21,7 +22,8 @@ use smccc::{psci, Smc};
 // registers, which `arch::smc` needs. TF-A has masked all interrupts, and they stay so.
 entry!(main, 16);
 fn main(_: u64, _: u64, _: u64, _: u64) -> ! {
-    framework::run_all(tests::TESTS);
+    arch::enable_vectors();
+    framework::run_all();
     power_off()
 }
 

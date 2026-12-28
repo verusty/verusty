@@ -1,19 +1,22 @@
 # What is trusted
 
-Verusty is at an early stage. Two crates are verified, `crates/core` and `crates/adapter`. The boot image uses both, and is not verified itself. This list covers all three, and grows with each stage.
+Verusty is at an early stage. Four crates are verified: `core`, `space`, `calls` and `adapter`. The boot image uses them, and is not verified itself. This list covers all of it, and grows with each stage.
+The TA and its service in `crates/user` are **not** trusted: the proofs hold whatever they do.
 [PROOFS.md](PROOFS.md) explains what is proven.
 
 ## For the proofs
 
 - **The tools:** Verus, its Z3, `vstd`, and rustc. In particular that the compiled code does what the verified source says. Tests check this only by sampling.
 - **The statements.** They must say what we want: `model.rs`, the statements in `theorems.rs` with the definitions that they use, and the contracts of the public
-  functions of `Table` in `thread.rs`. In the adapter: `does` and the theorems in `outcome.rs`, `request` in `message.rs`, `fast_answer` in `smc.rs`, and the contract of
-  `Adapter::call`. The proofs cannot tell. Read these to judge the work. `request` and `fast_answer` say what we understand of OP-TEE's interface; tests compare them with the real OP-TEE.
+  functions of `Table` in `thread.rs`. In `space`: `world.rs`. In `calls`: `rules.rs`, the definitions in `calls.rs`, and the contracts of `Tas`.
+  In the adapter: the contracts of `Adapter::enter`, `trap` and `start_all`, with `enters`, `trapped` and `leaves` in `step.rs`, `does` in `outcome.rs`, `asks` in `asks.rs`, `request` in `message.rs`, and `fast_answer` in `smc.rs`. The proofs cannot tell. Read these to judge the work. `request` and `fast_answer` say what we understand of OP-TEE's interface; tests compare them with the real OP-TEE.
 - **The model of the hardware's walk** through the page tables of the window, `window::walk`, and that `set_leaf` is the only place that writes the entry.
+- **The model of the tables of TAs,** in `crates/space`: the walk, which rights the bits of an entry give, and a TLB that may keep any old entry until its ASID is flushed. It was written from memory of the architecture
+  and compared only with the constants of `aarch64-paging`, not yet with the Arm manual.
 - **For the trial with several cores,** `route.rs`, the axioms of `vstd` about cells, atomics and ghost state. `vstd` treats atomics as sequentially consistent. That the instructions
   used on Arm give this, and that ordinary memory follows the lock, is trusted.
 
-Both crates contain no `assume`, `admit`, `axiom`, `external_body` or `unsafe`. `scripts/verify.sh` rejects them by a search of the text, and the first four also with Verus'
+The four crates contain no `assume`, `admit`, `axiom`, `external_body` or `unsafe`. `scripts/verify.sh` rejects them by a search of the text, and the first four also with Verus'
 own `--no-cheating`. The search is meant against mistakes, not against somebody who wants to deceive it.
 
 **What the image has to do.** The proofs of the adapter count only if the image:
@@ -22,23 +25,21 @@ own `--no-cheating`. The search is meant against mistakes, not against somebody 
 - passes the registers as Linux left them, and the number of the core that really runs
 - keeps the contract of `Glue`, which is **assumed**: `read` and `write` move each word once, only through the window, and `sync` makes the page tables visible and empties the TLBs of all cores.
   `example.rs` shows that the contract does not contradict itself, and that `read` may return anything. It does not show that the image keeps it
-- tells the adapter the truth about normal memory. That comes from the device tree, and secure memory is a constant in `memory.rs`
+- keeps the contract of `Hardware`, also **assumed**: `clear`, `fill` and the copies change exactly the page or bytes that they are told, `flush` removes all old entries of that ASID on all cores, and `print` shows the text and nothing else
+- tells the adapter the truth about normal memory. That comes from the device tree, and secure memory is a constant in `memory.rs`. Also about the places of tables, pool and programs: the proof says that these are used, not that they are right
+- after `User`, runs S-EL0 with exactly the frame and the `TTBR0` that it was given, and calls `trap` next on this core, with the frame and the reason as the processor left them
+- puts the vector registers of Linux back before each `Return`, so that nothing of a TA is left in them
 
-**What the kernel has to do for the core.** For registered memory the adapter is proven to: pin before use, `Release` before Linux is told `SUCCESS`, and leave no thread behind. Once there are TAs, the kernel also:
-- runs the thread that the answer names, with that thread's own registers, and shows it the registers from Linux only if the answer contains them
-- states the real reason when a thread stops, and reports every crash with `Kill`
-- runs a TA only between `EnterTa` and `LeaveTa` or `Kill`
-- clears an object only as its last user and before `Release`
-- wakes those who wait, as [THREADS.md](THREADS.md) describes
-
-These become proofs, or stay on this list.
+What [THREADS.md](THREADS.md) asks of a kernel that uses the core is proven for the verified code: pin before use, run the right thread, state the real reason, report crashes, clear before release, wake those who wait.
 
 ## For the boot image
 
 Nothing in `crates/image` is verified.
 
-- **Our code:** all of it, above all `entry.S`, the `unsafe` blocks, `link.ld`, and `scripts/mkimage.py`, which writes the load address into the image.
-- **The order of cache, TLB and barrier instructions** when the MMU goes on, for the window, for the device tree and around a suspend, and the values of `SCTLR`, `TCR`, `MAIR` and both `TTBR`. QEMU cannot show most mistakes in it.
+- **Our code:** all of it, above all `entry.S`, `user.S`, the `unsafe` blocks, `link.ld`, `build.rs`, and `scripts/mkimage.py`, which writes the load address into the image.
+- **`scripts/pack.py`,** which puts the programs into the image. It refuses `PACGA` and the registers of the activity monitors. At S-EL0 these end in EL3 and stop the machine, so a TA that got past it could do that.
+- **The order of cache, TLB and barrier instructions** when the MMU goes on, for the window, for the device tree and around a suspend, and the values of `SCTLR`, `TCR`, `MAIR`, both `TTBR`, `MDSCR`, `CNTKCTL` and `PSTATE.PAN`.
+  The same for flushes of spaces and the first barrier in `run_user`: when we left them out, no test on QEMU noticed. QEMU cannot show most mistakes in it.
 - **The page tables of the image itself,** the lower half. `aarch64-paging` writes them once at boot, and nothing from Linux gets in. `check.rs` compares each entry with fixed numbers at every boot, and asks the processor
   what it makes of them. That is a test, not a proof.
 - **Crates in the secure image:**
@@ -60,9 +61,10 @@ Nothing in `crates/image` is verified.
   since the holder may have failed. In this version every access is a single load or store instruction, so the worst that we expect is mixed characters. The crate does not promise that.
 
 - **The compiler:** that rustc and `core` emit no floating-point or unaligned access for this target, and no exclusive instruction in the code that runs before the MMU is on. There they would fault or not work. We looked at the disassembly.
-- **TF-A:** that it loads the whole image, enters it as [BOOT.md](BOOT.md) says, keeps the registers of the two worlds apart, and makes one call at a time on each core. It runs at a higher
+- **TF-A:** that it loads the whole image, enters it as [BOOT.md](BOOT.md) says, keeps the registers of the two worlds apart (but for those in [TA.md](TA.md#3-entry-and-exit), which we keep), is built with `ENABLE_SVE_FOR_SWD=1` if the chip has SVE, and makes one call at a time on each core. It runs at a higher
   privilege, so a fault there defeats everything here. The same holds for all that starts before it.
 - **The hardware:** that the normal world, and devices under its control, reach neither secure memory nor the secure UART. TF-A sets this up, and we do not check it.
+  Verusty refuses to start on a chip with SME, since it does not keep those registers for Linux.
 
 ## Tested only on QEMU
 
@@ -73,4 +75,5 @@ OP-TEE's QEMU setup. [TESTING.md](TESTING.md) lists what the tests leave out.
 
 - Availability. Linux can always stop calling us, or leave its calls unfinished.
 - Side channels, and faults that are injected into hardware.
-- A full table of registrations. After a kexec, memory that the old kernel registered stays registered, unless the new one uses the same cookie. OP-TEE keeps it too.
+- A full table of registrations. It has 256 places. **Any Linux process that may use the TEE can fill it** with buffers of one page. Then other clients can fail, and a session that Linux closes at that moment can stay open until the next boot. See [ADAPTER.md](ADAPTER.md).
+  After a kexec, memory that the old kernel registered stays registered, unless the new one uses the same cookie. OP-TEE keeps it too.

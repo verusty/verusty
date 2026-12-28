@@ -173,23 +173,26 @@ impl<const C: usize, const T: usize, const O: usize> Table<C, T, O> {
             forall|o: int| 0 <= o < O ==> (#[trigger] r@.objs[o]).kind == kinds@[o],
     {
         let free = Entry { kind: Kind::Memory, phase: Phase::Free, serial: 0, count: Ghost(0), parent: None, inside: None };
-        let mut objs = [free; O];
+        // Filled in place: a second array would be as large as the rest of the stack of a debug build.
+        let mut r = Table {
+            cores: [None; C],
+            slots: [Slot { run: Run::Free, serial: 0, count: Ghost(0) }; T],
+            pins: [[false; O]; T],
+            objs: [free; O],
+        };
         let mut o: usize = 0;
         while o < O
             invariant
                 0 <= o <= O,
-                forall|k: int| 0 <= k < O ==> #[trigger] objs@[k] == if k < o { Entry { kind: kinds@[k], ..free } } else { free },
+                r.cores@ == Seq::new(C as nat, |c: int| None::<usize>),
+                r.slots@ == Seq::new(T as nat, |t: int| Slot { run: Run::Free, serial: 0, count: Ghost(0) }),
+                forall|t: int, k: int| 0 <= t < T && 0 <= k < O ==> !#[trigger] r.pins@[t]@[k],
+                forall|k: int| 0 <= k < O ==> #[trigger] r.objs@[k] == if k < o { Entry { kind: kinds@[k], ..free } } else { free },
             decreases O - o,
         {
-            objs[o] = Entry { kind: kinds[o], ..free };
+            r.objs[o] = Entry { kind: kinds[o], ..free };
             o += 1;
         }
-        let r = Table {
-            cores: [None; C],
-            slots: [Slot { run: Run::Free, serial: 0, count: Ghost(0) }; T],
-            pins: [[false; O]; T],
-            objs,
-        };
         proof {
             assert forall|t: int| 0 <= t < T implies (#[trigger] r@.threads[t]).pins == Seq::new(O as nat, |o: int| false) by {
                 assert(r@.threads[t].pins =~= Seq::new(O as nat, |o: int| false));

@@ -11,29 +11,36 @@ mod console;
 mod devicetree;
 mod glue;
 mod memory;
+mod programs;
+mod user;
 
 use arm_sysregs::el1::registers::{SctlrEl1, TcrEl1};
 use console::println;
 use core::arch::global_asm;
-use glue::{Hardware, KERNEL};
+use glue::{Memory, Messages, KERNEL};
 use memory::LowerHalf;
 use verusty_adapter::config::CORES;
 use verusty_adapter::ram::{RamMap, Range};
+use verusty_adapter::step::Next;
 use verusty_adapter::{smc, window};
+use verusty_space::user::Frame;
 
-/// The start needs the most: a debug build has the whole table of the core on the stack, twice. `boot` checks how much.
-const STACK_SIZE: usize = 32 * 1024;
+/// The start needs the most: a debug build has four copies of the whole table of the core on the stack, some 14 KB each.
+/// `boot` checks how much.
+const STACK_SIZE: usize = 96 * 1024;
 /// From one stack to the next: below each lies a page that is not mapped, so that an overflow faults.
 const STACK_STRIDE: usize = STACK_SIZE + 4096;
 
 /// MMU and both caches off, little endian, no pointer authentication. Set are the bits that are
-/// reserved as one in Armv8.0, and the alignment checks for data and for sp at EL1 and EL0.
+/// reserved as one in Armv8.0, and the alignment checks for data and for sp at EL1 and EL0. And NTWE: S-EL0 may use `wfe`.
+/// The architecture lets it trap only if it would really wait, so a TA with it would crash now and then.
 const SCTLR_OFF: SctlrEl1 = SctlrEl1::LSMAOE
     .union(SctlrEl1::NTLSMD)
     .union(SctlrEl1::SPAN)
     .union(SctlrEl1::EIS)
     .union(SctlrEl1::TSCXT)
     .union(SctlrEl1::EOS)
+    .union(SctlrEl1::NTWE)
     .union(SctlrEl1::A)
     .union(SctlrEl1::SA)
     .union(SctlrEl1::SA0);
@@ -103,6 +110,8 @@ extern "C" fn boot(tree: usize) {
         "release"
     };
     println!("Verusty {}, {} build", env!("CARGO_PKG_VERSION"), build);
+    user::announce_demands();
+    user::start_core();
 
     assert!(tree != 0, "TF-A passed no device tree");
     let room = tree..tree + devicetree::ROOM;
@@ -145,7 +154,19 @@ fn start_adapter(tree: usize, bytes: &mut [u8]) -> bool {
 
     let mut kernel = KERNEL.lock();
     let leaf = kernel.window().leaf().as_ptr() as u64;
-    complete && kernel.start(map, leaf)
+    let tables = kernel.spaces_at().as_ptr() as u64;
+    let image = programs::range();
+    complete
+        && kernel.start_all(
+            map,
+            leaf,
+            programs::built_in(),
+            tables,
+            glue::pool(),
+            memory::first_entry(),
+            (image.start, image.end),
+            &mut Memory::new(),
+        )
 }
 
 /// Lets this core use the window. Each core has to.
@@ -159,7 +180,7 @@ fn use_window() {
 #[repr(C)]
 struct Answer([u32; 4]);
 
-/// Calls that may be suspended. The arguments are x0 to x7, chosen by the normal world.
+/// Calls that may be suspended, new ones and those that go on. The arguments are x0 to x7, chosen by the normal world.
 #[allow(clippy::too_many_arguments)]
 extern "C" fn yielding_smc(
     x0: u64,
@@ -172,8 +193,46 @@ extern "C" fn yielding_smc(
     x7: u64,
 ) -> Answer {
     let x = [x0, x1, x2, x3, x4, x5, x6, x7];
-    Answer(KERNEL.lock().call(arch::core_number(), x, &mut Hardware))
+    let core = arch::core_number();
+    let mut frame = EMPTY;
+    let mut memory = Memory::new();
+    // The lock is free again at the end of each of these statements, so S-EL0 never runs with it.
+    let mut next = KERNEL
+        .lock()
+        .enter(core, x, &mut frame, &mut Messages, &mut memory);
+    let mut linux = None;
+    loop {
+        let ttbr = match next {
+            Next::User { ttbr } => ttbr,
+            Next::Return(words) => {
+                if let Some(linux) = linux {
+                    user::Linux::load(linux);
+                }
+                return Answer(words);
+            }
+        };
+        let linux = linux.get_or_insert_with(user::Linux::save);
+        let trap = user::run(linux, &mut frame, ttbr);
+        next = KERNEL
+            .lock()
+            .trap(core, trap, &mut frame, &mut Messages, &mut memory);
+        // The console is slow, so other cores do not wait for it.
+        memory.say();
+    }
 }
+
+/// Before the kernel has filled it.
+const EMPTY: Frame = Frame {
+    x: [0; 31],
+    sp: 0,
+    pc: 0,
+    pstate: 0,
+    thread: 0,
+    fpcr: 0,
+    fpsr: 0,
+    unused: 0,
+    v: [0; 64],
+};
 
 /// Calls that run to their end. They need no state, so no lock.
 #[allow(clippy::too_many_arguments)]
@@ -192,6 +251,7 @@ extern "C" fn fast_smc(
 
 extern "C" fn cpu_on() {
     use_window();
+    user::start_core();
     check::this_core();
     println!(
         "verusty: core {:#x} on, number {}",
@@ -203,6 +263,7 @@ extern "C" fn cpu_on() {
 /// After a suspend with power down. Says nothing, since Linux may suspend a core whenever it is idle.
 extern "C" fn cpu_resume() {
     use_window();
+    user::start_core();
     check::this_core();
 }
 
@@ -210,13 +271,9 @@ extern "C" fn cpu_off() {
     println!("verusty: core {:#x} off", arch::core_id());
 }
 
-/// A secure interrupt arrived while the normal world ran. We have enabled none, so this is a surprise,
-/// but it has to be taken from the GIC, or it would come back at once and for ever.
+/// A secure interrupt arrived while the normal world ran.
 extern "C" fn fiq() {
-    match arch::take_interrupt() {
-        Some(id) => println!("verusty: unexpected interrupt {id}"),
-        None => println!("verusty: called for an interrupt, but none is pending"),
-    }
+    arch::report_interrupt();
 }
 
 extern "C" fn system_off() {

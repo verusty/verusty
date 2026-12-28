@@ -19,7 +19,7 @@ pub const MAX_PARAMS: u32 = 127;
 pub const USED_PARAMS: u32 = 6;
 /// We copy no more than this: the header and the parameters that can matter.
 pub const COPY_WORDS: usize = 28;
-/// Parameters of the RPC message that follows a message. Its content is not looked at in stage 1.
+/// Parameters of the RPC message that follows a message. We write it, and never read it.
 pub const RPC_PARAMS: u32 = 4;
 /// The answer: words 1 to 3 of the header.
 pub const ANSWER_WORDS: usize = 3;
@@ -39,7 +39,7 @@ pub const ATTR_RMEM_INPUT: u64 = 0x5;
 pub const ATTR_PAGE_LIST: u64 = 0x20a;
 
 /// More than this never fits into the registry.
-const MAX_BYTES: u64 = POOL_PAGES as u64 * PAGE;
+const MAX_BYTES: u64 = MOST_PAGES as u64 * PAGE;
 
 pub const TEE_SUCCESS: u32 = 0;
 pub const TEE_ERROR_BAD_PARAMETERS: u32 = 0xffff_0006;
@@ -56,6 +56,8 @@ pub enum Request {
     /// `list` is the address of the first page of the list, not checked yet but for its alignment.
     Register { cookie: u64, list: u64, offset: u64, size: u64 },
     Unregister { cookie: u64 },
+    /// Open, invoke or close. `asks` says what of a TA.
+    ForTa,
 }
 
 /// Bytes of a message with `n` parameters.
@@ -74,14 +76,10 @@ pub open spec fn attr_is_valid(attr: u64) -> bool {
     kind <= 11 && kind != 4 && kind != 8 && (attr / 0x100) % 2 == 0
 }
 
-/// There are no TAs, so the UUID does not matter. Nor do we look at the memory in the parameters.
-pub open spec fn open_result(words: Seq<u64>, n: u32) -> u32 {
-    if 2 <= n <= USED_PARAMS && words[4] == ATTR_SESSION && words[8] == ATTR_SESSION && login_exists(words[11])
-        && forall|i: int| 2 <= i < n ==> attr_is_valid(#[trigger] words[4 + 4 * i]) {
-        TEE_ERROR_ITEM_NOT_FOUND
-    } else {
-        TEE_ERROR_BAD_PARAMETERS
-    }
+/// The first two parameters describe the session, the others are for the TA.
+pub open spec fn open_is_good(words: Seq<u64>, n: u32) -> bool {
+    2 <= n <= USED_PARAMS && words[4] == ATTR_SESSION && words[8] == ATTR_SESSION && login_exists(words[11]) && forall|i: int|
+        2 <= i < n ==> attr_is_valid(#[trigger] words[4 + 4 * i])
 }
 
 pub open spec fn register_request(words: Seq<u64>, n: u32) -> Request {
@@ -89,7 +87,7 @@ pub open spec fn register_request(words: Seq<u64>, n: u32) -> Request {
     let (size, cookie) = (words[6], words[7]);
     if n != 1 || words[4] != ATTR_PAGE_LIST || size == 0 || cookie == 0 {
         Request::Answer { ret: TEE_ERROR_BAD_PARAMETERS }
-    } else if page_count(offset, size) > POOL_PAGES {
+    } else if page_count(offset, size) > MOST_PAGES {
         Request::Answer { ret: TEE_ERROR_OUT_OF_MEMORY }
     } else {
         Request::Register { cookie, list: (words[5] - offset) as u64, offset, size }
@@ -103,12 +101,10 @@ pub open spec fn request(words: Seq<u64>, room: int, rpc: bool) -> Request {
     let n = high(words[3]);
     if n > MAX_PARAMS || message_size(n) + (if rpc { message_size(RPC_PARAMS) } else { 0 }) > room {
         Request::Refuse { code: RETURN_EBADADDR }
-    } else if cmd == CMD_OPEN_SESSION {
-        Request::Answer { ret: open_result(words, n) }
-    } else if cmd == CMD_CLOSE_SESSION {
-        Request::Answer { ret: if n == 0 { TEE_ERROR_ITEM_NOT_FOUND } else { TEE_ERROR_BAD_PARAMETERS } }
-    } else if cmd == CMD_INVOKE_COMMAND || cmd == CMD_CANCEL {
-        // No session exists.
+    } else if cmd == CMD_OPEN_SESSION || cmd == CMD_INVOKE_COMMAND || cmd == CMD_CLOSE_SESSION {
+        Request::ForTa
+    } else if cmd == CMD_CANCEL {
+        // No call can be cancelled yet.
         Request::Answer { ret: TEE_ERROR_BAD_PARAMETERS }
     } else if cmd == CMD_REGISTER_SHM {
         register_request(words, n)
@@ -126,42 +122,6 @@ pub open spec fn request(words: Seq<u64>, room: int, rpc: bool) -> Request {
 /// How many words to copy when `room` bytes are there.
 pub open spec fn copy_words(room: int) -> int {
     if room / 8 < COPY_WORDS { room / 8 } else { COPY_WORDS as int }
-}
-
-/// `attr_is_valid` for the code.
-fn is_valid_attr(attr: u64) -> (r: bool)
-    ensures
-        r == attr_is_valid(attr),
-{
-    let kind = attr % 0x100;
-    kind <= 11 && kind != 4 && kind != 8 && (attr / 0x100) % 2 == 0
-}
-
-fn check_open(words: &[u64; PAGE_WORDS], n: u32) -> (r: u32)
-    ensures
-        r == open_result(words@, n),
-{
-    if n < 2 || n > USED_PARAMS || words[4] != ATTR_SESSION || words[8] != ATTR_SESSION {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
-    let login = words[11];
-    if !(login <= 2 || login >= 4 && login <= 6 || login == 0x8000_0000) {
-        return TEE_ERROR_BAD_PARAMETERS;
-    }
-    let mut i: usize = 2;
-    while i < n as usize
-        invariant
-            2 <= i <= n <= USED_PARAMS,
-            forall|k: int| 2 <= k < i ==> attr_is_valid(#[trigger] words@[4 + 4 * k]),
-        decreases n - i,
-    {
-        if !is_valid_attr(words[HEADER_WORDS + PARAM_WORDS * i]) {
-            assert(!attr_is_valid(words@[4 + 4 * (i as int)]));
-            return TEE_ERROR_BAD_PARAMETERS;
-        }
-        i += 1;
-    }
-    TEE_ERROR_ITEM_NOT_FOUND
 }
 
 fn check_register(words: &[u64; PAGE_WORDS], n: u32) -> (r: Request)
@@ -196,11 +156,9 @@ pub fn read_message(words: &[u64; PAGE_WORDS], room: usize, rpc: bool) -> (r: Re
     if (32 + 32 * n + second) as usize > room {
         return Request::Refuse { code: RETURN_EBADADDR };
     }
-    if cmd == CMD_OPEN_SESSION {
-        Request::Answer { ret: check_open(words, n) }
-    } else if cmd == CMD_CLOSE_SESSION {
-        Request::Answer { ret: if n == 0 { TEE_ERROR_ITEM_NOT_FOUND } else { TEE_ERROR_BAD_PARAMETERS } }
-    } else if cmd == CMD_INVOKE_COMMAND || cmd == CMD_CANCEL {
+    if cmd == CMD_OPEN_SESSION || cmd == CMD_INVOKE_COMMAND || cmd == CMD_CLOSE_SESSION {
+        Request::ForTa
+    } else if cmd == CMD_CANCEL {
         Request::Answer { ret: TEE_ERROR_BAD_PARAMETERS }
     } else if cmd == CMD_REGISTER_SHM {
         check_register(words, n)
@@ -268,33 +226,6 @@ pub proof fn only_the_copy_counts(a: Seq<u64>, b: Seq<u64>, room: int, rpc: bool
             assert(forall|i: int| 0 <= i < n ==> #[trigger] a[4 + 4 * i] == b[4 + 4 * i]);
         }
     }
-}
-
-/// Whatever Linux writes, no answer says that a session is open.
-pub proof fn no_session_opens(words: Seq<u64>, room: int, rpc: bool)
-    requires
-        low(words[0]) == CMD_OPEN_SESSION,
-    ensures
-        match request(words, room, rpc) {
-            Request::Refuse { code } => code == RETURN_EBADADDR,
-            Request::Answer { ret } => ret == TEE_ERROR_ITEM_NOT_FOUND || ret == TEE_ERROR_BAD_PARAMETERS,
-            _ => false,
-        },
-{
-}
-
-/// The message with which Linux opens a session without parameters, as for the list of devices.
-pub proof fn well_formed_open_is_not_found(words: Seq<u64>, room: int, rpc: bool)
-    requires
-        low(words[0]) == CMD_OPEN_SESSION,
-        high(words[3]) == 2,
-        words[4] == ATTR_SESSION,
-        words[8] == ATTR_SESSION,
-        words[11] == 0,
-        room >= 256,
-    ensures
-        request(words, room, rpc) == (Request::Answer { ret: TEE_ERROR_ITEM_NOT_FOUND }),
-{
 }
 
 /// The message with which the driver of Linux registers memory, written with the numbers of the interface: command 4, one

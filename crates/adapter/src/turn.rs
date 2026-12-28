@@ -1,8 +1,9 @@
-//! The table of the core while one call runs, and between two calls. Only specifications and proofs.
+//! The table of the core while one thread does something for Linux that needs no TA. Only specifications and proofs.
 //!
-//! Each lemma takes the events that `machine` sends for one purpose, and says what they do. So `machine` need
+//! Each lemma takes the events that `machine` or `serve` sends for one purpose, and says what they do. So the code need
 //! not know the rules of the core, and here they are used, not repeated.
 use crate::registry::Registered;
+use verusty_calls::calls::{kind_at, CORES, MEMORIES, OBJECTS, THREADS};
 use verusty_core::invariant::*;
 use verusty_core::model::*;
 use vstd::prelude::*;
@@ -19,38 +20,39 @@ pub open spec fn settled_entry(s: State, all: All, o: int) -> bool {
     }
 }
 
-/// No call is in progress, and exactly the memory that the core calls live is registered. Stage 2 has to
-/// allow suspended threads here.
-pub open spec fn idle(s: State, all: All) -> bool {
-    &&& s.objs.len() == all.len()
-    &&& s.threads.len() > 0
-    &&& forall|c: int| 0 <= c < s.cores.len() ==> #[trigger] s.cores[c] is None
-    &&& forall|t: int| s.is_thread(t) ==> (#[trigger] s.threads[t]).run == Run::Free
-    &&& forall|o: int| s.is_obj(o) ==> (#[trigger] s.objs[o]).kind == Kind::Memory
-    &&& forall|o: int| 0 <= o < all.len() ==> #[trigger] settled_entry(s, all, o)
+pub open spec fn no_pins() -> Seq<bool> {
+    Seq::new(OBJECTS as nat, |o: int| false)
 }
 
-/// One call is in progress, on core `c`. Its thread holds the memory `own` in which its message lies, and
-/// `making`, which is not complete yet. All else is as in `idle`.
-pub open spec fn busy(s: State, all: All, c: int, own: Option<int>, making: Option<int>) -> bool {
-    &&& s.objs.len() == all.len()
-    &&& s.threads.len() > 0
-    &&& 0 <= c < s.cores.len()
-    &&& s.cores[c] is Some
-    &&& forall|d: int| 0 <= d < s.cores.len() && d != c ==> #[trigger] s.cores[d] is None
-    &&& forall|t: int| s.is_thread(t) && t != s.cores[c]->Some_0 ==> (#[trigger] s.threads[t]).run == Run::Free
-    &&& forall|o: int| s.is_obj(o) ==> (#[trigger] s.objs[o]).kind == Kind::Memory
-    &&& forall|o: int| #[trigger] s.holds(s.cores[c]->Some_0 as int, o) <==> s.is_obj(o) && (own == Some(o) || making == Some(o))
-    &&& own matches Some(o) ==> s.is_obj(o) && all[o] is Some && making != own
+/// Only the memory in which the message lies.
+pub open spec fn only(own: Option<int>) -> Seq<bool> {
+    Seq::new(OBJECTS as nat, |o: int| own == Some(o))
+}
+
+pub open spec fn is_sized(s: State) -> bool {
+    &&& s.cores.len() == CORES && s.threads.len() == THREADS && s.objs.len() == OBJECTS
+    &&& forall|o: int| 0 <= o < OBJECTS ==> (#[trigger] s.objs[o]).kind == kind_at(o)
+}
+
+/// Thread `t` was free in state `a`. Since then it has run on core `core`, and it now holds the memory `pins`. Of this
+/// `making` is not complete yet. Other threads are as they were: suspended, at S-EL0 on other cores, or free. So are
+/// sessions and the TA.
+pub open spec fn busy(a: State, s: State, all: All, core: usize, t: usize, pins: Seq<bool>, making: Option<int>) -> bool {
+    &&& is_sized(a) && is_sized(s) && all.len() == MEMORIES && pins.len() == OBJECTS
+    &&& core < CORES && a.cores[core as int] is None
+    &&& t < THREADS && a.threads[t as int].run == Run::Free
+    &&& s.cores == a.cores.update(core as int, Some(t))
+    &&& s.threads == a.threads.update(t as int, Thread { run: Run::Running(core), pins, ..a.threads[t as int] })
+    &&& forall|o: int| MEMORIES <= o < OBJECTS ==> !#[trigger] pins[o] && s.objs[o] == a.objs[o]
     &&& making matches Some(o) ==> {
-        &&& s.is_obj(o)
+        &&& 0 <= o < MEMORIES && pins[o]
         &&& s.objs[o].phase == Phase::New
         &&& all[o] matches Some(m) ==> m.handle == number(o, s.objs[o].serial)
     }
-    &&& forall|o: int| 0 <= o < all.len() && making != Some(o) ==> #[trigger] settled_entry(s, all, o)
+    &&& forall|o: int| 0 <= o < MEMORIES && making != Some(o) ==> #[trigger] settled_entry(s, all, o)
 }
 
-proof fn number_names_index(o: int, serial: nat, handle: u32)
+pub proof fn number_names_index(o: int, serial: nat, handle: u32)
     requires
         0 <= o < INDEXES - 1,
         handle == number(o, serial),
@@ -61,205 +63,268 @@ proof fn number_names_index(o: int, serial: nat, handle: u32)
     assert((high * 1024 + o + 1) % 1024 == o + 1);
 }
 
-/// Nobody else holds anything.
-proof fn alone(s: State, all: All, c: int, own: Option<int>, making: Option<int>, o: int)
+/// Memory belongs to nothing, and nobody is inside of it.
+proof fn memory_is_plain(s: State, o: int)
     requires
         inv(s),
-        busy(s, all, c, own, making),
+        is_sized(s),
+        0 <= o < MEMORIES,
     ensures
-        !s.held_by_other(s.cores[c]->Some_0 as int, o),
         !s.has_child(o),
-        s.is_obj(o) ==> s.objs[o].parent is None && s.objs[o].inside is None,
+        s.objs[o].parent is None,
+        s.objs[o].inside is None,
+        s.objs[o].kind == Kind::Memory,
 {
     reveal(parents_live);
-    assert forall|u: int| u != s.cores[c]->Some_0 implies !#[trigger] s.holds(u, o) by {
-        if s.holds(u, o) {
-            assert(s.threads[u].run == Run::Free);
-        }
-    }
+    assert(kind_at(o) == Kind::Memory);
     assert forall|k: int| !#[trigger] s.is_child(k, o) by {
         if s.is_obj(k) {
-            assert(s.objs[k].kind == Kind::Memory);
+            assert(s.objs[k].kind == kind_at(k));
         }
     }
-    if s.is_obj(o) {
-        assert(s.objs[o].kind == Kind::Memory);
-    }
 }
 
-pub proof fn call_begins(s: State, all: All, core: usize, out: Out, z: State)
+/// A free thread takes the call, or nothing has changed.
+pub proof fn call_begins(a: State, all: All, core: usize, out: Out, z: State)
     requires
-        inv(s),
-        idle(s, all),
-        step(s, Event::Enter { core }, out, z),
-        core < s.cores.len(),
+        inv(a),
+        is_sized(a),
+        all.len() == MEMORIES,
+        forall|o: int| 0 <= o < MEMORIES ==> #[trigger] settled_entry(a, all, o),
+        step(a, Event::Enter { core }, out, z),
     ensures
-        out is Started,
-        busy(z, all, core as int, None, None),
+        match out {
+            Out::Started { thread } => busy(a, z, all, core, thread, no_pins(), None) && z.objs == a.objs,
+            Out::Refused(Refusal::NoThread) => z == a && core < CORES && a.cores[core as int] is None && forall|t: int|
+                0 <= t < THREADS ==> #[trigger] a.threads[t].run != Run::Free,
+            Out::Refused(_) => z == a && (core >= CORES || a.cores[core as int] is Some),
+            _ => false,
+        },
 {
-    assert(s.cores[core as int] is None);
-    assert(s.threads[0].run == Run::Free && s.is_thread(0));
-    let t = z.cores[core as int]->Some_0 as int;
-    assert forall|o: int| !#[trigger] z.holds(t, o) by {
-        if z.holds(t, o) {
-            assert(s.holds(t, o));
+    if core < CORES && a.cores[core as int] is None {
+        if let Out::Started { thread } = out {
+            let t = thread as int;
+            assert forall|o: int| 0 <= o < OBJECTS implies !#[trigger] a.threads[t].pins[o] by {
+                assert(!a.holds(t, o));
+            }
+            assert(a.threads[t].pins =~= no_pins());
+            assert forall|o: int| 0 <= o < MEMORIES implies #[trigger] settled_entry(z, all, o) by {
+                assert(settled_entry(a, all, o));
+            }
+        } else {
+            assert forall|t: int| 0 <= t < THREADS implies #[trigger] a.threads[t].run != Run::Free by {
+                assert(a.is_thread(t));
+            }
         }
     }
-    assert forall|o: int| 0 <= o < all.len() implies #[trigger] settled_entry(z, all, o) by {
-        assert(settled_entry(s, all, o));
-    }
 }
 
-pub proof fn call_ends(s: State, all: All, core: usize, out: Out, z: State)
+/// `y` is `s` with other pins of this thread.
+proof fn pins_become(a: State, s: State, all: All, core: usize, t: usize, pins: Seq<bool>, o: int, pinned: bool, z: State)
     requires
-        inv(s),
-        busy(s, all, core as int, None, None),
-        step(s, Event::Exit { core }, out, z),
+        busy(a, s, all, core, t, pins, None),
+        0 <= o < MEMORIES,
+        z == s || z == s.set_pin(t as int, o, pinned),
+        z == s ==> pins[o] == pinned,
     ensures
-        out is Exited,
-        idle(z, all),
+        busy(a, z, all, core, t, pins.update(o, pinned), None),
+        z.objs == s.objs,
 {
-    let t = s.cores[core as int]->Some_0 as int;
-    assert(forall|o: int| !#[trigger] s.holds(t, o));
-    assert forall|o: int| 0 <= o < all.len() implies #[trigger] settled_entry(z, all, o) by {
-        assert(settled_entry(s, all, o));
+    let after = pins.update(o, pinned);
+    if z == s {
+        assert(after =~= pins);
+    } else {
+        assert(z.threads =~= a.threads.update(t as int, Thread { run: Run::Running(core), pins: after, ..a.threads[t as int] }));
+    }
+    assert forall|p: int| 0 <= p < MEMORIES implies #[trigger] settled_entry(z, all, p) by {
+        assert(settled_entry(s, all, p));
     }
 }
 
-/// The memory in which the message lies stays while the call runs.
-pub proof fn own_is_pinned(s: State, all: All, core: usize, o: int, handle: u32, out: Out, z: State)
+/// Registered memory is pinned. If the thread holds it already, nothing changes, so nobody has to look first.
+pub proof fn memory_is_pinned(a: State, s: State, all: All, core: usize, t: usize, pins: Seq<bool>, o: int, handle: u32, out: Out, z: State)
     requires
         inv(s),
-        busy(s, all, core as int, None, None),
-        0 <= o < all.len(),
+        busy(a, s, all, core, t, pins, None),
+        0 <= o < MEMORIES,
         all[o] matches Some(m) && m.handle == handle,
         step(s, Event::Pin { core, kind: Kind::Memory, handle }, out, z),
     ensures
-        out is Pinned,
-        busy(z, all, core as int, Some(o), None),
+        busy(a, z, all, core, t, pins.update(o, true), None),
+        z.objs == s.objs,
 {
     assert(settled_entry(s, all, o));
     number_names_index(o, s.objs[o].serial, handle);
-    let t = s.cores[core as int]->Some_0 as int;
-    assert(!s.holds(t, o));
-    assert(s.objs[o].kind == Kind::Memory);
-    assert(z == s.set_pin(t, o, true));
-    pins_changed(s, z, t, o, true);
-    assert forall|p: int| 0 <= p < all.len() implies #[trigger] settled_entry(z, all, p) by {
-        assert(settled_entry(s, all, p));
+    memory_is_plain(s, o);
+    assert(s.holds(t as int, o) == pins[o]);
+    pins_become(a, s, all, core, t, pins, o, true, z);
+}
+
+/// The other way.
+pub proof fn memory_is_unpinned(a: State, s: State, all: All, core: usize, t: usize, pins: Seq<bool>, o: usize, out: Out, z: State)
+    requires
+        inv(s),
+        busy(a, s, all, core, t, pins, None),
+        o < MEMORIES,
+        step(s, Event::Unpin { core, obj: o }, out, z),
+    ensures
+        busy(a, z, all, core, t, pins.update(o as int, false), None),
+        z.objs == s.objs,
+{
+    memory_is_plain(s, o as int);
+    assert(settled_entry(s, all, o as int));
+    assert(s.holds(t as int, o as int) == pins[o as int]);
+    pins_become(a, s, all, core, t, pins, o as int, false, z);
+}
+
+/// Whether another call uses this memory. Suspended or at S-EL0, it held it already in `a`.
+pub proof fn others_are_seen(a: State, s: State, all: All, core: usize, t: usize, pins: Seq<bool>, o: usize, out: Out, z: State)
+    requires
+        inv(a),
+        inv(s),
+        busy(a, s, all, core, t, pins, None),
+        o < MEMORIES,
+        pins[o as int],
+        step(s, Event::Look { core, obj: o }, out, z),
+    ensures
+        z == s,
+        out matches Out::Seen { sole, .. } && sole == !exists|u: int| 0 <= u < THREADS && #[trigger] a.threads[u].pins[o as int],
+{
+    let k = o as int;
+    memory_is_plain(s, k);
+    assert(s.holds(t as int, k));
+    assert(!a.holds(t as int, k));
+    if s.held_by_other(t as int, k) {
+        let u = choose|u: int| u != t && #[trigger] s.holds(u, k);
+        assert(a.threads[u].pins[k]);
+    }
+    if exists|u: int| 0 <= u < THREADS && #[trigger] a.threads[u].pins[k] {
+        let u = choose|u: int| 0 <= u < THREADS && #[trigger] a.threads[u].pins[k];
+        assert(a.holds(u, k));
+        assert(s.holds(u, k));
     }
 }
 
-/// Who holds what after `set_pin`, for the thread itself.
-proof fn pins_changed(s: State, z: State, t: int, o: int, pinned: bool)
+/// The thread holds nothing any more, and leaves. All threads and cores are as before the call.
+pub proof fn call_ends(a: State, s: State, all: All, core: usize, t: usize, pins: Seq<bool>, out: Out, z: State)
     requires
-        sizes(s),
-        s.is_thread(t),
-        s.is_obj(o),
-        z.objs.len() == s.objs.len(),
-        z.threads == s.set_pin(t, o, pinned).threads,
+        busy(a, s, all, core, t, pins, None),
+        forall|o: int| 0 <= o < MEMORIES ==> !#[trigger] pins[o],
+        a.threads[t as int].pins == no_pins(),
+        step(s, Event::Exit { core }, out, z),
     ensures
-        forall|k: int| #[trigger] z.holds(t, k) == if k == o { pinned } else { s.holds(t, k) },
-        forall|u: int| s.is_thread(u) ==> (#[trigger] z.threads[u]).run == s.threads[u].run,
+        out is Exited,
+        z == (State { objs: s.objs, ..a }),
+        forall|o: int| 0 <= o < MEMORIES ==> #[trigger] settled_entry(z, all, o),
 {
-    assert(s.threads[t].pins.len() == s.objs.len());
-}
-
-pub proof fn own_is_unpinned(s: State, all: All, core: usize, o: usize, out: Out, z: State)
-    requires
-        inv(s),
-        busy(s, all, core as int, Some(o as int), None),
-        step(s, Event::Unpin { core, obj: o }, out, z),
-    ensures
-        out is Unpinned,
-        busy(z, all, core as int, None, None),
-{
-    let t = s.cores[core as int]->Some_0 as int;
-    alone(s, all, core as int, Some(o as int), None, o as int);
-    assert(settled_entry(s, all, o as int));
-    assert(s.holds(t, o as int));
-    assert(s.objs[o as int].kind == Kind::Memory);
-    assert(z == s.set_pin(t, o as int, false));
-    pins_changed(s, z, t, o as int, false);
-    assert forall|p: int| 0 <= p < all.len() implies #[trigger] settled_entry(z, all, p) by {
-        assert(settled_entry(s, all, p));
+    assert forall|o: int| !#[trigger] s.holds(t as int, o) by {
+        if s.is_obj(o) {
+            assert(!pins[o]);
+        }
+    }
+    assert(pins =~= no_pins());
+    assert(z.cores =~= a.cores);
+    assert(z.threads =~= a.threads);
+    assert forall|o: int| 0 <= o < MEMORIES implies #[trigger] settled_entry(z, all, o) by {
+        assert(settled_entry(s, all, o));
     }
 }
 
 /// There is an object for a registration exactly if the registry has a free entry.
-pub proof fn memory_is_created(s: State, all: All, core: usize, own: Option<int>, out: Out, z: State)
+pub proof fn memory_is_created(a: State, s: State, all: All, core: usize, t: usize, pins: Seq<bool>, out: Out, z: State)
     requires
         inv(s),
-        busy(s, all, core as int, own, None),
+        busy(a, s, all, core, t, pins, None),
         step(s, Event::Create { core, kind: Kind::Memory, parent: None }, out, z),
     ensures
         match out {
             Out::Created { obj, handle } => {
-                &&& obj < all.len()
+                &&& obj < MEMORIES
                 &&& all[obj as int] is None
+                &&& !pins[obj as int]
                 &&& handle == number(obj as int, z.objs[obj as int].serial)
-                &&& busy(z, all, core as int, own, Some(obj as int))
+                &&& busy(a, z, all, core, t, pins.update(obj as int, true), Some(obj as int))
             },
-            _ => z == s && forall|o: int| 0 <= o < all.len() ==> #[trigger] all[o] is Some,
+            _ => z == s && forall|o: int| 0 <= o < MEMORIES ==> #[trigger] all[o] is Some,
         },
 {
-    let t = s.cores[core as int]->Some_0 as int;
     match out {
         Out::Created { obj, handle } => {
             let o = obj as int;
+            assert(s.objs[o].kind == kind_at(o));
             assert(settled_entry(s, all, o));
-            assert(!s.holds(t, o));
-            pins_changed(s, z, t, o, true);
-            assert forall|p: int| 0 <= p < all.len() && p != o implies #[trigger] settled_entry(z, all, p) by {
+            assert(!s.holds(t as int, o));
+            assert(z.threads =~= a.threads.update(t as int, Thread { run: Run::Running(core), pins: pins.update(o, true), ..a.threads[t as int] }));
+            assert forall|p: int| 0 <= p < MEMORIES && p != o implies #[trigger] settled_entry(z, all, p) by {
                 assert(settled_entry(s, all, p));
                 assert(z.objs[p] == s.objs[p]);
             }
         },
         _ => {
-            assert forall|o: int| 0 <= o < all.len() implies #[trigger] all[o] is Some by {
+            assert forall|o: int| 0 <= o < MEMORIES implies #[trigger] all[o] is Some by {
                 assert(settled_entry(s, all, o));
-                assert(s.is_obj(o) && s.objs[o].kind == Kind::Memory);
+                assert(s.is_obj(o) && s.objs[o].kind == kind_at(o));
             }
         },
     }
 }
 
 /// `busy` looks at a new entry only for its handle.
-pub proof fn new_entry_is_kept(s: State, all: All, c: int, own: Option<int>, o: int, m: Registered)
+pub proof fn new_entry_is_kept(a: State, s: State, all: All, core: usize, t: usize, pins: Seq<bool>, o: int, m: Registered)
     requires
-        busy(s, all, c, own, Some(o)),
+        busy(a, s, all, core, t, pins, Some(o)),
         m.handle == number(o, s.objs[o].serial),
     ensures
-        busy(s, all.update(o, Some(m)), c, own, Some(o)),
+        busy(a, s, all.update(o, Some(m)), core, t, pins, Some(o)),
 {
     let after = all.update(o, Some(m));
-    assert forall|p: int| 0 <= p < after.len() && p != o implies #[trigger] settled_entry(s, after, p) by {
+    assert forall|p: int| 0 <= p < MEMORIES && p != o implies #[trigger] settled_entry(s, after, p) by {
         assert(settled_entry(s, all, p));
     }
 }
 
 /// The new object has gone, and nobody saw it.
-pub proof fn new_memory_is_dropped(s: State, all: All, core: usize, own: Option<int>, o: usize, out1: Out, y: State, out2: Out, z: State)
+pub proof fn new_memory_is_dropped(
+    a: State,
+    s: State,
+    all: All,
+    core: usize,
+    t: usize,
+    pins: Seq<bool>,
+    o: usize,
+    out1: Out,
+    y: State,
+    out2: Out,
+    z: State,
+)
     requires
         inv(s),
         inv(y),
-        busy(s, all, core as int, own, Some(o as int)),
+        busy(a, s, all, core, t, pins, Some(o as int)),
         step(s, Event::Unpin { core, obj: o }, out1, y),
         step(y, Event::Release { core, obj: o }, out2, z),
     ensures
         out2 is Released,
-        busy(z, all.update(o as int, None), core as int, own, None),
+        busy(a, z, all.update(o as int, None), core, t, pins.update(o as int, false), None),
 {
-    let t = s.cores[core as int]->Some_0 as int;
-    let after = all.update(o as int, None);
-    alone(s, all, core as int, own, Some(o as int), o as int);
-    assert(s.holds(t, o as int));
-    assert(y.threads == s.threads);
-    assert forall|u: int, k: int| #[trigger] y.holds(u, k) == s.holds(u, k) by {}
-    assert(!y.held_by_other(t, o as int));
-    pins_changed(y, z, t, o as int, false);
-    assert forall|p: int| 0 <= p < after.len() implies #[trigger] settled_entry(z, after, p) by {
-        if p != o {
+    let k = o as int;
+    let th = t as int;
+    let after = all.update(k, None);
+    memory_is_plain(s, k);
+    assert(s.holds(th, k));
+    assert(!s.held_by_other(th, k)) by {
+        reveal(new_private);
+        if s.held_by_other(th, k) {
+            let u = choose|u: int| u != th && #[trigger] s.holds(u, k);
+            assert(s.holds(u, k) && s.holds(th, k));
+        }
+    }
+    assert(y == s.set_phase(k, Phase::Closing).set_inside(k, None));
+    assert forall|u: int, p: int| #[trigger] y.holds(u, p) == s.holds(u, p) by {}
+    assert(!y.held_by_other(th, k));
+    assert(z.threads =~= a.threads.update(th, Thread { run: Run::Running(core), pins: pins.update(k, false), ..a.threads[th] }));
+    assert forall|p: int| 0 <= p < MEMORIES implies #[trigger] settled_entry(z, after, p) by {
+        if p != k {
             assert(settled_entry(s, all, p));
             assert(z.objs[p] == s.objs[p]);
         }
@@ -267,29 +332,40 @@ pub proof fn new_memory_is_dropped(s: State, all: All, core: usize, own: Option<
 }
 
 /// The new object is complete. From now on others may use it.
-pub proof fn new_memory_is_live(s: State, all: All, core: usize, own: Option<int>, o: usize, out1: Out, y: State, out2: Out, z: State)
+pub proof fn new_memory_is_live(
+    a: State,
+    s: State,
+    all: All,
+    core: usize,
+    t: usize,
+    pins: Seq<bool>,
+    o: usize,
+    out1: Out,
+    y: State,
+    out2: Out,
+    z: State,
+)
     requires
         inv(s),
         inv(y),
-        busy(s, all, core as int, own, Some(o as int)),
+        busy(a, s, all, core, t, pins, Some(o as int)),
         all[o as int] matches Some(m) && m.complete(),
         step(s, Event::Publish { core, obj: o }, out1, y),
         step(y, Event::Unpin { core, obj: o }, out2, z),
     ensures
         out2 is Unpinned,
-        busy(z, all, core as int, own, None),
+        busy(a, z, all, core, t, pins.update(o as int, false), None),
 {
-    let t = s.cores[core as int]->Some_0 as int;
-    alone(s, all, core as int, own, Some(o as int), o as int);
-    assert(s.holds(t, o as int));
-    assert(y.threads == s.threads);
-    assert(y.holds(t, o as int));
-    assert(y.objs[o as int].kind == s.objs[o as int].kind);
-    assert(z == y.set_pin(t, o as int, false));
-    assert forall|k: int| #[trigger] y.holds(t, k) == s.holds(t, k) by {}
-    pins_changed(y, z, t, o as int, false);
-    assert forall|p: int| 0 <= p < all.len() implies #[trigger] settled_entry(z, all, p) by {
-        if p != o {
+    let k = o as int;
+    let th = t as int;
+    memory_is_plain(s, k);
+    assert(s.holds(th, k));
+    assert(y == s.set_phase(k, Phase::Live));
+    assert(y.holds(th, k));
+    assert(z == y.set_pin(th, k, false));
+    assert(z.threads =~= a.threads.update(th, Thread { run: Run::Running(core), pins: pins.update(k, false), ..a.threads[th] }));
+    assert forall|p: int| 0 <= p < MEMORIES implies #[trigger] settled_entry(z, all, p) by {
+        if p != k {
             assert(settled_entry(s, all, p));
             assert(z.objs[p] == s.objs[p]);
         }
@@ -297,37 +373,53 @@ pub proof fn new_memory_is_live(s: State, all: All, core: usize, own: Option<int
 }
 
 /// The core has released the memory: nobody uses it, and its handle is worthless.
-pub proof fn memory_is_released(s: State, all: All, core: usize, own: Option<int>, o: usize, handle: u32, out1: Out, y: State, out2: Out, z: State)
+pub proof fn memory_is_released(
+    a: State,
+    s: State,
+    all: All,
+    core: usize,
+    t: usize,
+    pins: Seq<bool>,
+    o: usize,
+    handle: u32,
+    out1: Out,
+    y: State,
+    out2: Out,
+    z: State,
+)
     requires
         inv(s),
         inv(y),
-        busy(s, all, core as int, own, None),
-        o < all.len(),
-        own != Some(o as int),
+        busy(a, s, all, core, t, pins, None),
+        o < MEMORIES,
+        !pins[o as int],
+        !exists|u: int| 0 <= u < THREADS && #[trigger] a.threads[u].pins[o as int],
         all[o as int] matches Some(m) && m.handle == handle,
         step(s, Event::Close { core, kind: Kind::Memory, handle }, out1, y),
         step(y, Event::Release { core, obj: o }, out2, z),
     ensures
         out2 is Released,
-        busy(z, all.update(o as int, None), core as int, own, None),
+        busy(a, z, all.update(o as int, None), core, t, pins, None),
 {
-    let t = s.cores[core as int]->Some_0 as int;
-    let after = all.update(o as int, None);
-    assert(settled_entry(s, all, o as int));
-    number_names_index(o as int, s.objs[o as int].serial, handle);
-    assert(s.objs[o as int].kind == Kind::Memory);
-    assert(!s.holds(t, o as int));
-    alone(s, all, core as int, own, None, o as int);
-    assert(y == s.set_pin(t, o as int, true).set_phase(o as int, Phase::Closing));
-    pins_changed(s, y, t, o as int, true);
-    assert forall|u: int| u != t implies !#[trigger] y.holds(u, o as int) by {
-        if y.holds(u, o as int) {
-            assert(s.holds(u, o as int));
+    let k = o as int;
+    let th = t as int;
+    let after = all.update(k, None);
+    assert(settled_entry(s, all, k));
+    number_names_index(k, s.objs[k].serial, handle);
+    memory_is_plain(s, k);
+    assert(!s.holds(th, k));
+    assert(y == s.set_pin(th, k, true).set_phase(k, Phase::Closing));
+    assert forall|u: int| u != th implies !#[trigger] y.holds(u, k) by {
+        if y.holds(u, k) {
+            assert(a.threads[u].pins[k]);
         }
     }
-    pins_changed(y, z, t, o as int, false);
-    assert forall|p: int| 0 <= p < after.len() implies #[trigger] settled_entry(z, after, p) by {
-        if p != o {
+    assert(y.holds(th, k));
+    memory_is_plain(y, k);
+    assert(pins.update(k, true).update(k, false) =~= pins);
+    assert(z.threads =~= a.threads.update(th, Thread { run: Run::Running(core), pins, ..a.threads[th] }));
+    assert forall|p: int| 0 <= p < MEMORIES implies #[trigger] settled_entry(z, after, p) by {
+        if p != k {
             assert(settled_entry(s, all, p));
             assert(z.objs[p] == s.objs[p]);
         }

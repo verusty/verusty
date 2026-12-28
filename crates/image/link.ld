@@ -25,6 +25,15 @@ SECTIONS
         *(.rodata .rodata.*)
     } > SECURE
 
+    /* The packed programs for S-EL0. The kernel reads them, and shows their pages to S-EL0. So nothing else may lie in
+       these pages. */
+    .programs : ALIGN(4096) {
+        __programs_start = .;
+        KEEP(*(.programs))
+        . = ALIGN(4096);
+        __programs_end = .;
+    } > SECURE
+
     /* From here on read and write. */
     .data : ALIGN(4096) {
         __data_start = .;
@@ -38,6 +47,12 @@ SECTIONS
         *(.bss .bss.* COMMON)
         . = ALIGN(16);
         __bss_end = .;
+    } > SECURE
+
+    /* Memory for programs at S-EL0. Not cleared here: the kernel does it before it gives a page away. */
+    .pool (NOLOAD) : ALIGN(4096) {
+        KEEP(*(.pool))
+        . = ALIGN(4096);
     } > SECURE
 
     /* Not cleared: nothing reads a stack before writing it. Each stack has a guard page below it. */

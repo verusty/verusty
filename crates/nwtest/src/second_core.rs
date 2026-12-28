@@ -17,33 +17,48 @@ const MILLISECONDS: u64 = 700;
 const AT_MOST: u64 = 4000;
 
 /// What the second core has to do. Written by the first core.
-const ORDER: u64 = SHARED;
+pub const ORDER: u64 = SHARED;
 /// The order that the second core has seen last, one that it follows from then on.
-const SEEN: u64 = SHARED + 8;
+pub const SEEN: u64 = SHARED + 8;
 /// Rounds of the second core.
-const ROUNDS: u64 = SHARED + 16;
+pub const ROUNDS: u64 = SHARED + 16;
 /// Wrong answers that it got.
-const WRONG: u64 = SHARED + 24;
+pub const WRONG: u64 = SHARED + 24;
 /// Number of targets, then five words for each: address with the width in bit 0, and four values.
 const TARGETS: u64 = SHARED + 32;
 
-const REST: u64 = 0;
+pub const REST: u64 = 0;
 const CHANGE: u64 = 1;
-const CALL: u64 = 2;
+pub const CALL: u64 = 2;
+/// Resume the call whose ticket is at TICKET, whenever the word at GO has changed.
+pub const RESUME: u64 = 3;
+/// Use a TA, see `session::use_ta`.
+pub const USE_TA: u64 = 4;
+
+/// The first core counts here, and the second one says at ANSWERED which of these it has done.
+pub const GO: u64 = SHARED + 0x800;
+pub const TICKET: u64 = SHARED + 0x808;
+pub const ANSWERED: u64 = SHARED + 0x810;
+/// w0 to w3 of that call.
+pub const ANSWER: u64 = SHARED + 0x818;
+/// How often the second core has used the TA, and how often that went wrong.
+pub const USED: u64 = SHARED + 0x840;
+pub const USED_BADLY: u64 = SHARED + 0x848;
 
 const COOKIES: [u64; 2] = [0xace_0001, 0xace_0002];
-const OWN_MESSAGE: u64 = 0x5060_0000;
+pub const OWN_MESSAGE: u64 = 0x5060_0000;
 
 /// A place that changes all the time.
-struct Target {
-    address: u64,
+pub struct Target {
+    pub address: u64,
     /// Only the 32 bits at the address. The other half is the answer or has its own target.
-    half: bool,
-    values: [u64; 4],
+    pub half: bool,
+    pub values: [u64; 4],
 }
 
 /// Entered from `arch::second_entry` with a stack of its own.
 pub extern "C" fn second_main() -> ! {
+    arch::enable_vectors();
     let mut random = Random(SEED ^ 0x2222);
     let mut rounds = 0;
     let mut wrong = 0;
@@ -69,12 +84,38 @@ pub extern "C" fn second_main() -> ! {
                 wrong += calls_of_second_core(rounds);
                 write(WRONG, wrong);
             }
+            RESUME => {
+                let go = read(GO);
+                if go != read(ANSWERED) {
+                    fence(SeqCst);
+                    let w = plain_smc([RETURN_FROM_RPC, 0, 0, read(TICKET), 0, 0, 0, 0]);
+                    for (n, w) in w.into_iter().enumerate() {
+                        write(ANSWER + 8 * n as u64, w as u64);
+                    }
+                    fence(SeqCst);
+                    write(ANSWERED, go);
+                }
+            }
+            USE_TA => match crate::session::use_ta(rounds) {
+                true => write(USED, read(USED) + 1),
+                false => write(USED_BADLY, read(USED_BADLY) + 1),
+            },
             _ => core::hint::spin_loop(),
         }
         fence(SeqCst);
         rounds += 1;
         write(ROUNDS, rounds);
     }
+}
+
+/// An SMC of the second core. Through the crate, since `arch::smc` is for one core.
+pub fn plain_smc(x: [u64; 8]) -> [u32; 4] {
+    let mut args = [0; 17];
+    args[..7].copy_from_slice(&x[1..]);
+    fence(SeqCst);
+    let result = smccc::smc64(x[0] as u32, args);
+    fence(SeqCst);
+    core::array::from_fn(|n| result[n] as u32)
 }
 
 /// Calls that never wait in OP-TEE either. Returns the number of wrong answers.
@@ -107,14 +148,14 @@ fn calls_of_second_core(round: u64) -> u64 {
     wrong
 }
 
-fn after(milliseconds: u64) -> impl Fn() -> bool {
+pub fn after(milliseconds: u64) -> impl Fn() -> bool {
     let start = arch::counter();
     let ticks = arch::counter_frequency() * milliseconds / 1000;
     move || arch::counter().wrapping_sub(start) > ticks
 }
 
 /// Gives an order and waits until the second core follows it, so it no longer does what it did.
-fn order(what: u64) -> TestResult {
+pub fn order(what: u64) -> TestResult {
     let new = ((read(ORDER) & !0xff) + 0x100) | what;
     fence(SeqCst);
     write(ORDER, new);
@@ -132,13 +173,13 @@ fn order(what: u64) -> TestResult {
 }
 
 /// Starts the second core, if it does not run yet.
-fn start() -> TestResult {
+pub fn start() -> TestResult {
     // Only the first core looks at this.
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.load(SeqCst) {
         return order(REST);
     }
-    for n in 0..128 {
+    for n in 0..2 * PAGE / 8 {
         write(SHARED + 8 * n, 0);
     }
     fence(SeqCst);
@@ -148,7 +189,7 @@ fn start() -> TestResult {
     order(REST)
 }
 
-fn change(targets: &[Target]) -> TestResult {
+pub fn change(targets: &[Target]) -> TestResult {
     order(REST)?;
     for (n, target) in targets.iter().enumerate() {
         let at = TARGETS + 8 + 40 * n as u64;

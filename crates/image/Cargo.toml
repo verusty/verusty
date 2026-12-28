@@ -18,6 +18,8 @@ arm-sysregs.workspace = true
 dtoolkit.workspace = true
 spin.workspace = true
 verusty-adapter.workspace = true
+verusty-calls.workspace = true
+verusty-space.workspace = true
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -114,8 +114,8 @@ checked for the host and for the bare-metal target. Verus, Z3, rustc and `vstd` 
 
 ## What is not proven
 
-**That the kernel uses the table well.** For registered memory at stage 1 this is proven, in [ADAPTER.md](ADAPTER.md). For TAs it is still open. The kernel must ask for the right events: pin before use, run a TA only between `EnterTa` and `LeaveTa` or `Kill`, wake those who wait as described above, tell Linux that memory is unregistered
-only after `Release`, and clear the memory of a TA only as its sole user.
+**That the kernel uses the table well** is not proven here, but in the crates that use it: in [ADAPTER.md](ADAPTER.md) for messages and registered memory, in [TA.md](TA.md) for sessions and the TA. They ask for the right events: pin before use, run a TA only between `EnterTa` and `LeaveTa` or `Kill`, wake those who wait as described above,
+tell Linux that memory is unregistered only after `Release`, and clear the memory of a TA only as its sole user. That the image runs S-EL0 when and with what it is told is trusted.
 
 **That anything ends.** If Linux never resumes a thread, its slot and objects stay in use, and whoever waits for them waits on. Two threads that each close
 what the other uses wait forever, so a call from Linux should close while it uses nothing else. The same holds for two threads that are each inside a TA and want to enter the
@@ -125,7 +125,7 @@ other's: a thread that is inside a TA should not wait for another one, but give 
 
 - Who waits. The table does not know it, so it cannot serve them in order, and a thread can be overtaken again and again.
 - Instances that stay without a session (keep-alive), cancelling, time limits, and FF-A's own rules for giving memory back.
-- What is in objects and registers: that belongs to stages 1, 2 and 4.
+- What is in objects and registers. For the TA of stage 2 see [TA.md](TA.md), storage belongs to stage 4.
 
 ## Several cores
 
@@ -148,6 +148,6 @@ The boot image has a waiting lock since stage 1, `spin`, with interrupts masked.
 1. A lock that waits. The trial gives up when the lock is taken. That a waiting loop ends cannot be proven without a fair lock, so this needs an exception, listed
    in `TRUSTED.md`, or a lock with a queue. Interrupts must be masked while a core holds the lock.
 2. Tokens for pins. As with registers, a pin should be a permission to read the object, and the only user of a closing object should get the full one.
-3. That registers have the same value after a resume as before. The trial proves only who may touch them.
+3. That registers have the same value after a resume as before. The trial proves only who may touch them. For the table behind one lock this is `registers_come_back` in [TA.md](TA.md).
 4. The start: `Table::new` and the lock in static memory, and one token for each core, given out once. That core `c` passes its own number is trusted to the entry code.
 5. `vstd` treats atomics as sequentially consistent. That the instructions used on Arm give this, and that normal memory follows the lock, is trusted.

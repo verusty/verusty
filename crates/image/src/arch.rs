@@ -5,13 +5,15 @@ use core::ops::Range;
 
 use arm_sysregs::el0::accessors::{read_ctr_el0, read_currentel};
 use arm_sysregs::el1::accessors::{
-    read_icc_iar1_el1, read_mpidr_el1, read_sctlr_el1, read_tcr_el1, read_tpidr_el1,
-    write_icc_eoir1_el1, write_tcr_el1, write_tpidr_el1, write_ttbr1_el1,
+    read_icc_iar1_el1, read_id_aa64mmfr1_el1, read_mpidr_el1, read_sctlr_el1, read_tcr_el1,
+    read_tpidr_el1, read_ttbr0_el1, write_icc_eoir1_el1, write_tcr_el1, write_tpidr_el1,
+    write_ttbr1_el1,
 };
 use arm_sysregs::el1::registers::{IccEoir1El1, SctlrEl1, TcrEl1, TpidrEl1, Ttbr1El1};
 use verusty_adapter::config::PAGE_WORDS;
 use verusty_adapter::window::WINDOW;
 
+use crate::console::println;
 use crate::CORES;
 
 pub fn exception_level() -> u8 {
@@ -85,11 +87,27 @@ pub fn sync_window() {
     }
 }
 
-/// Tells the compiler that something other than Rust code reads this table. Else it could see that the adapter
-/// enters a page, never reads the entry, and removes it, and leave out both writes. No instruction comes of it.
-pub fn tables_are_read(leaf: &[u64; PAGE_WORDS]) {
+/// Tells the compiler that something other than Rust code reads and writes this memory. Else it could see that the
+/// adapter enters a page, never reads the entry, and removes it, and leave out both writes. No instruction comes of it.
+pub fn seen_by_others<T>(it: *const T) {
     // SAFETY: no instruction.
-    unsafe { asm!("/* {0} */", in(reg) leaf.as_ptr(), options(nostack, preserves_flags)) };
+    unsafe { asm!("/* {0} */", in(reg) it, options(nostack, preserves_flags)) };
+}
+
+/// Makes the tables of S-EL0 as they are now visible to the hardware, and removes all entries of one ASID from the TLBs of
+/// all cores.
+pub fn flush_space(asid: u64) {
+    // SAFETY: as in `sync_window`.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi aside1is, {asid}",
+            "dsb ish",
+            "isb",
+            asid = in(reg) asid << 48,
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 /// Writes this memory back from all caches, and removes it from them.
@@ -101,6 +119,28 @@ pub fn write_back(range: Range<usize>) {
     }
     // SAFETY: a barrier.
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+/// After S-EL0, and after each copy for it: the tables are those of the kernel, and it could not use memory of S-EL0 by an
+/// ordinary access. Nothing else would show a mistake there, since a space has the kernel's memory too.
+pub fn kernel_is_alone() {
+    let root = read_ttbr0_el1().bits();
+    assert!(
+        root == &raw const crate::memory::TABLES as u64,
+        "TTBR0_EL1 is {root:#x}"
+    );
+    assert!(user_memory_is_banned(), "PSTATE.PAN is off");
+}
+
+/// True also on a chip before Armv8.1, which cannot do it.
+fn user_memory_is_banned() -> bool {
+    if read_id_aa64mmfr1_el1().pan() == 0 {
+        return true;
+    }
+    let pan: u64;
+    // SAFETY: PSTATE.PAN, which is there as the chip has the feature.
+    unsafe { asm!("mrs {}, s3_0_c4_c2_3", out(reg) pan, options(nomem, nostack, preserves_flags)) };
+    pan >> 22 & 1 == 1
 }
 
 /// Notes that this core reports a failure. Returns false if it did so before: then the report
@@ -135,7 +175,7 @@ pub fn bss_is_clear() -> bool {
 ///
 /// `arm-gic` has the same two steps, but brings a second version of `arm-sysregs`, and leaves the
 /// barriers to us as well.
-pub fn take_interrupt() -> Option<u32> {
+fn take_interrupt() -> Option<u32> {
     let id = read_icc_iar1_el1().intid();
     // SAFETY: a barrier. The GIC sees the acknowledgement before anything that follows.
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
@@ -147,6 +187,15 @@ pub fn take_interrupt() -> Option<u32> {
     // SAFETY: a barrier. The interrupt has ended before we go on.
     unsafe { asm!("isb", options(nostack, preserves_flags)) };
     Some(id)
+}
+
+/// A secure interrupt arrived. We have enabled none, so this is a surprise, but it has to be taken from the GIC, or it
+/// would come back at once and for ever.
+pub fn report_interrupt() {
+    match take_interrupt() {
+        Some(id) => println!("verusty: unexpected interrupt {id}"),
+        None => println!("verusty: called for an interrupt, but none is pending"),
+    }
 }
 
 pub fn stop() -> ! {

@@ -27,7 +27,7 @@ pub open spec fn page_count(offset: u64, size: u64) -> int {
 }
 
 pub open spec fn good_range(offset: u64, size: u64) -> bool {
-    offset < PAGE && size > 0 && page_count(offset, size) <= POOL_PAGES
+    offset < PAGE && size > 0 && page_count(offset, size) <= MOST_PAGES
 }
 
 /// Where a message lies.
@@ -90,17 +90,147 @@ pub ghost struct Piece {
 
 pub type Pieces = Seq<Option<Piece>>;
 
+/// The end of the pool for `len` pages in a row. What lies behind `MOST_PAGES` is only for single pages.
+pub open spec fn end_for(len: int) -> int {
+    if len > 1 { MOST_PAGES as int } else { POOL_PAGES as int }
+}
+
+/// How many entries have more than one page.
+pub open spec fn longs(pieces: Pieces) -> nat
+    decreases pieces.len(),
+{
+    if pieces.len() == 0 {
+        0
+    } else {
+        longs(pieces.drop_last()) + if is_long(pieces.last()) { 1nat } else { 0 }
+    }
+}
+
+pub open spec fn is_long(piece: Option<Piece>) -> bool {
+    piece matches Some(p) && p.len > 1
+}
+
+pub proof fn longs_after_update(pieces: Pieces, o: int, piece: Option<Piece>)
+    requires
+        0 <= o < pieces.len(),
+    ensures
+        longs(pieces.update(o, piece)) + (if is_long(pieces[o]) { 1int } else { 0 }) == longs(pieces) + if is_long(piece) { 1int } else { 0 },
+    decreases pieces.len(),
+{
+    let after = pieces.update(o, piece);
+    if o < pieces.len() - 1 {
+        longs_after_update(pieces.drop_last(), o, piece);
+        assert(after.drop_last() =~= pieces.drop_last().update(o, piece));
+    } else {
+        assert(after.drop_last() =~= pieces.drop_last());
+    }
+}
+
+proof fn no_entry_is_long(pieces: Pieces)
+    requires
+        forall|o: int| 0 <= o < pieces.len() ==> #[trigger] pieces[o] is None,
+    ensures
+        longs(pieces) == 0,
+    decreases pieces.len(),
+{
+    if pieces.len() > 0 {
+        assert(pieces.last() is None);
+        assert forall|o: int| 0 <= o < pieces.drop_last().len() implies #[trigger] pieces.drop_last()[o] is None by {
+            assert(pieces[o] is None);
+        }
+        no_entry_is_long(pieces.drop_last());
+    }
+}
+
+/// How many entries have one page.
+pub open spec fn singles(pieces: Pieces) -> nat
+    decreases pieces.len(),
+{
+    if pieces.len() == 0 {
+        0
+    } else {
+        singles(pieces.drop_last()) + if pieces.last() matches Some(p) && p.len == 1 { 1nat } else { 0 }
+    }
+}
+
+pub proof fn all_are_long_or_single(pieces: Pieces)
+    requires
+        forall|o: int| 0 <= o < pieces.len() ==> (#[trigger] pieces[o] matches Some(p) ==> p.len > 0),
+    ensures
+        longs(pieces) + singles(pieces) <= pieces.len(),
+        (forall|o: int| 0 <= o < pieces.len() ==> #[trigger] pieces[o] is Some) ==> longs(pieces) + singles(pieces) == pieces.len(),
+    decreases pieces.len(),
+{
+    if pieces.len() > 0 {
+        let before = pieces.drop_last();
+        assert(pieces.last() == pieces[pieces.len() - 1]);
+        assert forall|o: int| 0 <= o < before.len() implies (#[trigger] before[o] matches Some(p) ==> p.len > 0) by {
+            assert(before[o] == pieces[o]);
+        }
+        if forall|o: int| 0 <= o < pieces.len() ==> #[trigger] pieces[o] is Some {
+            assert forall|o: int| 0 <= o < before.len() implies #[trigger] before[o] is Some by {
+                assert(before[o] == pieces[o]);
+            }
+        }
+        all_are_long_or_single(before);
+    }
+}
+
+/// Of more places than there are entries of one page, one is taken by none of these.
+proof fn some_place_is_left(pieces: Pieces, places: Set<int>) -> (r: int)
+    requires
+        singles(pieces) < places.len(),
+    ensures
+        places.contains(r),
+        forall|o: int| 0 <= o < pieces.len() ==> (#[trigger] pieces[o] matches Some(p) ==> p.len == 1 ==> p.first != r),
+    decreases pieces.len(),
+{
+    if pieces.len() == 0 {
+        places.choose()
+    } else {
+        let before = pieces.drop_last();
+        let rest = match pieces.last() {
+            Some(p) if p.len == 1 => places.remove(p.first),
+            _ => places,
+        };
+        let r = some_place_is_left(before, rest);
+        assert forall|o: int| 0 <= o < pieces.len() implies (#[trigger] pieces[o] matches Some(p) ==> p.len == 1 ==> p.first != r) by {
+            if o < before.len() {
+                assert(before[o] == pieces[o]);
+            } else {
+                assert(pieces[o] == pieces.last());
+            }
+        }
+        r
+    }
+}
+
+/// Among the last `KEPT` pages of the pool, where no longer piece can lie.
+pub proof fn kept_place_is_free(pieces: Pieces) -> (r: int)
+    requires
+        forall|o: int| 0 <= o < pieces.len() ==> (#[trigger] pieces[o] matches Some(p) ==> p.len > 0 && p.first + p.len <= end_for(p.len)),
+        singles(pieces) < KEPT,
+    ensures
+        free_at(pieces, r, 1),
+{
+    let places = vstd::set_lib::set_int_range(MOST_PAGES as int, POOL_PAGES as int);
+    vstd::set_lib::lemma_int_range(MOST_PAGES as int, POOL_PAGES as int);
+    some_place_is_left(pieces, places)
+}
+
 /// `len` pages from `first` on belong to no entry.
 pub open spec fn free_at(pieces: Pieces, first: int, len: int) -> bool {
     &&& 0 <= first
-    &&& first + len <= POOL_PAGES
+    &&& first + len <= end_for(len)
     &&& forall|o: int| 0 <= o < pieces.len() ==> (#[trigger] pieces[o] matches Some(p) ==> first + len <= p.first || p.first + p.len
         <= first)
 }
 
-/// Whether `len` more pages find a place. The pool can be in pieces, so this is more than a sum.
+/// Whether `len` more pages find a place. The pool can be in pieces, so this is more than a sum. And `KEPT` entries are
+/// never used for more than one page.
 pub open spec fn room_for(pieces: Pieces, len: int) -> bool {
-    exists|first: int| free_at(pieces, first, len)
+    &&& exists|first: int| free_at(pieces, first, len)
+    &&& len > 1 ==> longs(pieces) < MEMORIES - KEPT
 }
 
 #[derive(Clone, Copy)]
@@ -186,10 +316,11 @@ pub proof fn cookie_names_one(all: Seq<Option<Registered>>, o: int, cookie: u64)
 pub proof fn empty_registry_has_room(pieces: Pieces, len: int)
     requires
         forall|o: int| 0 <= o < pieces.len() ==> #[trigger] pieces[o] is None,
-        0 <= len <= POOL_PAGES,
+        0 <= len <= MOST_PAGES,
     ensures
         room_for(pieces, len),
 {
+    no_entry_is_long(pieces);
     assert(free_at(pieces, 0, len));
 }
 
@@ -204,8 +335,9 @@ pub open spec fn pieces_are_apart(pieces: Pieces) -> bool {
 pub proof fn forgotten_piece_is_free(pieces: Pieces, o: int, len: int)
     requires
         0 <= o < pieces.len(),
-        pieces[o] matches Some(p) && 0 <= len <= p.len && 0 <= p.first && p.first + p.len <= POOL_PAGES,
+        pieces[o] matches Some(p) && 0 <= len <= p.len && 0 <= p.first && p.first + p.len <= end_for(p.len),
         pieces_are_apart(pieces),
+        longs(pieces) <= MEMORIES - KEPT,
     ensures
         room_for(pieces.update(o, None), len),
 {
@@ -219,6 +351,7 @@ pub proof fn forgotten_piece_is_free(pieces: Pieces, o: int, len: int)
         }
     }
     assert(free_at(after, p.first, len));
+    longs_after_update(pieces, o, None);
 }
 
 impl Entry {
@@ -231,7 +364,7 @@ impl Entry {
         &&& good_range(self.offset, self.size)
         &&& self.total == page_count(self.offset, self.size)
         &&& self.have <= self.total
-        &&& self.first + self.total <= POOL_PAGES
+        &&& self.first + self.total <= end_for(self.total as int)
     }
 
     spec fn with(self, pool: Seq<u64>) -> Registered {
@@ -273,6 +406,7 @@ impl Registry {
                 &&& e.cookie != f.cookie
                 &&& e.first + e.total <= f.first || f.first + f.total <= e.first
             }))
+        &&& longs(self.pieces()) <= MEMORIES - KEPT
     }
 
     /// Above all, a cookie names one registration.
@@ -299,10 +433,11 @@ impl Registry {
             self.pieces().len() == MEMORIES,
             forall|o: int| 0 <= o < MEMORIES ==> match #[trigger] self@[o] {
                 Some(m) => self.pieces()[o] matches Some(p) && p.len == page_count(m.offset, m.size) && 0 <= p.first && p.first
-                    + p.len <= POOL_PAGES,
+                    + p.len <= end_for(p.len),
                 None => self.pieces()[o] is None,
             },
             pieces_are_apart(self.pieces()),
+            longs(self.pieces()) <= MEMORIES - KEPT,
     {
         assert forall|a: int, b: int| 0 <= a < MEMORIES && 0 <= b < MEMORIES && a != b implies (#[trigger] self.pieces()[a] matches Some(p) ==> (
             #[trigger] self.pieces()[b] matches Some(q) ==> p.first + p.len <= q.first || q.first + q.len <= p.first)) by {
@@ -323,6 +458,9 @@ impl Registry {
         let r = Registry { entries: [None; MEMORIES], pool: [0; POOL_PAGES] };
         assert(r@ =~= Seq::new(MEMORIES as nat, |o: int| None::<Registered>));
         assert(r.pieces() =~= Seq::new(MEMORIES as nat, |o: int| None::<Piece>));
+        proof {
+            no_entry_is_long(r.pieces());
+        }
         r
     }
 
@@ -369,7 +507,7 @@ impl Registry {
                 Some(end) => exists|o: int|
                     0 <= o < MEMORIES && (#[trigger] self.pieces()[o] matches Some(p) && p.first < first + total && first < p.first
                         + p.len && end == p.first + p.len && end <= POOL_PAGES),
-                None => free_at(self.pieces(), first as int, total as int),
+                None => first + total <= end_for(total as int) ==> free_at(self.pieces(), first as int, total as int),
             },
     {
         let mut o: usize = 0;
@@ -394,22 +532,55 @@ impl Registry {
         None
     }
 
+    /// How many entries have more than one page.
+    fn count_longs(&self) -> (n: usize)
+        ensures
+            n == longs(self.pieces()),
+    {
+        let mut n: usize = 0;
+        let mut o: usize = 0;
+        while o < MEMORIES
+            invariant
+                0 <= n <= o <= MEMORIES,
+                n == longs(self.pieces().take(o as int)),
+            decreases MEMORIES - o,
+        {
+            assert(self.pieces().take(o + 1).drop_last() =~= self.pieces().take(o as int));
+            assert(self.pieces().take(o + 1).last() == self.pieces()[o as int]);
+            if let Some(e) = self.entries[o] {
+                assert(self.pieces()[o as int] == Some(e.piece()));
+                if e.total > 1 {
+                    n += 1;
+                }
+            }
+            o += 1;
+        }
+        assert(self.pieces().take(MEMORIES as int) =~= self.pieces());
+        n
+    }
+
     /// The first place in the pool with so many free pages in a row.
     fn search(&self, total: usize) -> (r: Option<usize>)
         requires
             self.wf(),
-            0 < total <= POOL_PAGES,
+            0 < total <= MOST_PAGES,
         ensures
             match r {
-                Some(first) => free_at(self.pieces(), first as int, total as int),
+                Some(first) => free_at(self.pieces(), first as int, total as int) && self.has_room(total as int),
                 None => !self.has_room(total as int),
             },
     {
+        if total > 1 && self.count_longs() >= MEMORIES - KEPT {
+            return None;
+        }
+        let end = if total > 1 { MOST_PAGES } else { POOL_PAGES };
         let mut first: usize = 0;
-        while first <= POOL_PAGES - total
+        while first <= end - total
             invariant
                 self.wf(),
-                0 < total <= POOL_PAGES,
+                0 < total <= MOST_PAGES,
+                end == end_for(total as int),
+                total > 1 ==> longs(self.pieces()) < MEMORIES - KEPT,
                 0 <= first <= POOL_PAGES,
                 // Whatever is free lies further on.
                 forall|p: int| #[trigger] free_at(self.pieces(), p, total as int) ==> p >= first,
@@ -473,6 +644,11 @@ impl Registry {
                 assert(before.pieces()[o] is Some <==> before.entries@[o] is Some);
             }
             let m = Registered { cookie, handle, offset, size, pages: Seq::empty() };
+            longs_after_update(before.pieces(), obj as int, Some(entry.piece()));
+            assert(self.pieces() =~= before.pieces().update(obj as int, Some(entry.piece())));
+            assert(before.pieces()[obj as int] is None) by {
+                assert(before@[obj as int] == before.at(obj as int));
+            }
             assert(entry.with(self.pool@).pages =~= m.pages);
             assert(self@ =~= before@.update(obj as int, Some(m)));
         }
@@ -605,6 +781,41 @@ impl Registry {
         Some(Place { page: self.pool[e.first + i], offset: (from % PAGE) as usize, room: room as usize })
     }
 
+    /// The core's name for this memory, its first byte, and its size.
+    pub fn about(&self, obj: usize) -> (r: (u32, u64, u64))
+        requires
+            self.wf(),
+            obj < MEMORIES,
+            self@[obj as int] is Some,
+        ensures
+            self@[obj as int] matches Some(m) && r == (m.handle, m.offset, m.size),
+    {
+        assert(self@[obj as int] == self.at(obj as int));
+        match self.entries[obj] {
+            Some(e) => (e.handle, e.offset, e.size),
+            None => (0, 0, 0),
+        }
+    }
+
+    /// Page `i` of this memory.
+    pub fn page(&self, obj: usize, i: u64) -> (r: u64)
+        requires
+            self.wf(),
+            obj < MEMORIES,
+            self@[obj as int] matches Some(m) && i < m.pages.len(),
+        ensures
+            r == self@[obj as int]->0.pages[i as int],
+    {
+        assert(self@[obj as int] == self.at(obj as int));
+        match self.entries[obj] {
+            Some(e) => {
+                assert(self.entries@[obj as int] == Some(e));
+                self.pool[e.first + i as usize]
+            },
+            None => 0,
+        }
+    }
+
     /// Only after the core has released the object, or if it never was complete.
     pub fn forget(&mut self, obj: usize)
         requires
@@ -620,6 +831,9 @@ impl Registry {
         self.entries[obj] = None;
         assert(self@ =~= before@.update(obj as int, None));
         assert(self.pieces() =~= before.pieces().update(obj as int, None));
+        proof {
+            longs_after_update(before.pieces(), obj as int, None);
+        }
     }
 }
 

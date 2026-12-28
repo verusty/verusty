@@ -104,7 +104,8 @@ instance who calls, gives it only the storage key of its TA, and ends it with th
 can expose the keys of its own TA.
 
 **Cost:** at least two switches of address space for each call, buffers that must be copied or mapped, memory for each instance, and time to start
-one. We measure an empty round trip at stage 2, before the interface is fixed.
+one. Measured at stage 2, from the TA to a service and back: 3,745 instructions without data, and 13,643 with 4096 bytes each way [M]. An empty system call takes 1,453. These are counts
+from QEMU and no times; only hardware can tell whether it is fast enough. Most of it is verified code that copies whole register frames, which can be improved.
 
 ### Algorithms
 
@@ -163,7 +164,7 @@ Secure and normal memory follow different rules:
 There are two ways to use normal memory:
 
 - **Registered:** a range with a handle that Verusty chooses. SMC lets Linux choose a number, so the adapter keeps a table from that number to our handle.
-  Unregistering waits for users, because Linux frees the pages even if we refuse [S].
+  While a call uses the memory, unregistering is refused as busy. Linux's driver never asks for it then, since each call holds a reference [S].
 - **Borrowed:** a checked physical range, for one call. SMC needs this: the first registration itself arrives in memory that is not registered [S].
 
 FF-A maps to the first, and also gives memory back in a separate step.
@@ -189,7 +190,8 @@ of what Linux sends, stay in verified code. Those of the image itself are made o
 
 ## Security goal
 
-*Draft of 2026-12-27, after a comparison with [Komodo](https://doi.org/10.1145/3132747.3132782) (SOSP 2017). Nothing here is proven yet.*
+*Draft of 2026-12-27, after a comparison with [Komodo](https://doi.org/10.1145/3132747.3132782) (SOSP 2017). The goal is not proven. Since stage 2 some parts are: saved registers come back, freed pages are cleared,
+and what the kernel gives to Linux is one function of a short list, see [TA.md](TA.md#8-the-theorems).*
 
 For each TA, against Linux and all other TAs working together, over any order of steps on any number of cores:
 
@@ -202,7 +204,7 @@ exist, with tickets and handles; memory sizes; refusals such as "in use". What i
 
 **What Linux sees** is the result registers, normal memory, and floating-point and SVE registers. TF-A restores the other general registers, and is trusted for that.
 
-**What the proof needs first:** an owner for each thread, session, instance and page, which the model does not have yet; and a fixed or released choice wherever the model says "any free slot".
+**What the proof needs first:** an owner for each thread, session, instance and page, which the model has since stage 2 for its one TA; and a fixed or released choice wherever the model says "any free slot".
 We also prove that the assumptions of each top-level theorem can be met, by two executions with different secrets, and that each step gives back what the next one assumes.
 
 **To keep the later proof cheap,** the kernel follows four rules from the first TA on: everything that Linux gets leaves through one place in the code; each page, thread, session and instance
@@ -252,7 +254,7 @@ being deleted or replaced by an older version, since there is no RPMB; the claim
 
 The case lists are goals from reading the tests [S], to be confirmed at each stage.
 
-**Effort.** Only the part up to the first TA is estimated, in elapsed hours of Claude sessions, without human reviews [E]:
+**Effort.** The first estimate covered only the part up to the first TA, in elapsed hours of Claude sessions, without human reviews [E]:
 
 | P | 0 | 1 | 2 | Sum |
 |---|---|---|---|---|
@@ -261,7 +263,18 @@ The case lists are goals from reading the tests [S], to be confirmed at each sta
 The first version gave 75 to 270 hours for everything. **That was too low, and is withdrawn.** It extrapolated from `verus-kernel`, which has one core, fixed page
 tables and almost no other software around it. It also left out most of the code outside the kernel. OP-TEE has about 5,700 lines for the crypto layer without the
 algorithms, 4,200 for storage without RPMB, and 4,000 for the ELF loader [M]. One reviewer guesses 200 to 600 hours for everything. The other sees no
-basis for any number. We estimate the rest after stage 2, from what stages P to 2 really took.
+basis for any number.
+
+**What it took** [M], elapsed, with proofs, tests and reviews by agents: P and 0 about 4 hours, stage 1 about 5 and a half, stage 2 about 8. Together **about 18**, a little below the estimate.
+
+**New estimate for the rest** [E], also in elapsed hours and without human reviews:
+
+| 3b | 3a | 4 | 5 | 6 | 7 | Sum |
+|---|---|---|---|---|---|---|
+| 6-15 | 4-12 | 8-25 | 10-30 | 15-45 | 6-20 | **49-147** |
+
+It is a judgement from three data points, and less certain the later the stage. So far nearly all work was in our own small kernel. Stages 5 to 7 need much more code around it: the libraries for TAs, a loader, crypto, storage.
+The first number to check it against is that of 3b. Stage 8 and the security proof (S) are not estimated.
 
 **SMC first,** since the tested QEMU stack uses it and only BL32 changes. **FF-A next,** so that the core's memory interface has two users early.
 Without a hypervisor in the secure world (3b), Verusty must then be the partition manager (SPMC) itself: discovery, message buffers, sharing with descriptors in
@@ -309,4 +322,6 @@ The layers follow RF-A, which has unit tests on the host with a fake platform, a
 
 ## Next
 
-Stages P, 0 and 1 are done, on QEMU. P and 0 together took about 4 hours [M], where we had estimated 6 to 21. Stage 1 took about 5 and a half [M], against 4 to 12. Next is stage 2.
+Stages P, 0 and 1 are done, on QEMU. P and 0 together took about 4 hours [M], where we had estimated 6 to 21. Stage 1 took about 5 and a half [M], against 4 to 12.
+Stage 2 is done too, on QEMU, in about 8 hours [M], against 10 to 30. Its limits are in [TA.md](TA.md): one built-in TA, 16 sessions, and a table of registrations that a client can fill.
+Next is stage 3b.

@@ -1,6 +1,16 @@
 // Entry from TF-A, the vector table for its dispatcher (opteed), and the exception vectors.
 // docs/BOOT.md describes the contract.
 
+// From here on an ordinary access of the kernel to memory of S-EL0 faults. Only `ldtr` and `sttr` still work. Before Armv8.1
+// the processor cannot do this. After each exception it is off again, so user.S has the same. Changes x9.
+.macro ban_user_memory
+    mrs     x9, id_aa64mmfr1_el1
+    ubfx    x9, x9, #20, #4             // PAN
+    cbz     x9, 9f
+    .inst   0xd500419f                  // msr pan, #1
+9:
+.endm
+
 // Sets sp to the top of this core's own stack. Keeps x0-x8, changes x9-x11 and the flags.
 // The index is computed as TF-A does on this platform: 16 cores in a cluster. `core_number` in arch.rs
 // does the same. A core outside the range has no stack, so it stops here, without a message.
@@ -22,9 +32,10 @@
     adrp    x11, __stacks_start
     add     x11, x11, :lo12:__stacks_start
     add     x10, x10, #1
-    mov     x9, #{STACK_STRIDE}
+    ldr     x9, ={STACK_STRIDE}
     madd    x11, x10, x9, x11
     mov     sp, x11
+    ban_user_memory
 .endm
 
 // Puts EL1 into a known state on a core that TF-A has just given us, with the MMU and the caches off.
@@ -39,6 +50,12 @@
     add     x9, x9, :lo12:exception_vectors
     msr     vbar_el1, x9
     msr     tpidr_el1, xzr              // no failure reported yet, see `start_reporting`
+    // S-EL0 can read both. TF-A keeps them apart from those of the normal world.
+    msr     tpidrro_el0, xzr
+    mov     x9, #1                      // EL0PCTEN: it may read the physical counter, and no other timer register
+    msr     cntkctl_el1, x9
+    mov     x9, #0x1000                 // TDCC: nor the channel to a debugger, which both worlds share
+    msr     mdscr_el1, x9
     isb
 .endm
 
@@ -232,11 +249,19 @@ stop:
 1:  wfe
     b       1b
 
-// Every exception is an error at this stage: report it and stop.
+// An exception of the kernel itself is an error: report it and stop.
 .macro vector index
     .balign 0x80
     mov     x0, #\index
     b       exception
+.endm
+
+// S-EL0 stopped: back to whoever called `run_user`, see user.S.
+.macro user_vector kind
+    .balign 0x80
+    stp     x0, x1, [sp, #-16]!
+    mov     x1, #\kind
+    b       user_exit
 .endm
 
 .balign 0x800
@@ -249,10 +274,10 @@ exception_vectors:
     vector  5
     vector  6
     vector  7
-    vector  8
-    vector  9
-    vector  10
-    vector  11
+    user_vector 0
+    user_vector 1
+    user_vector 2
+    user_vector 3
     vector  12
     vector  13
     vector  14

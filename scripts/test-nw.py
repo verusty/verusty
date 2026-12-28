@@ -49,8 +49,24 @@ MESSAGE_TESTS = """
     register_same_cookie unregister_malformed registered_message_place register_until_full
     more_calls_than_threads random_messages race_message race_page_list race_two_callers
 """.split()
-TESTS = CALL_TESTS + MESSAGE_TESTS + ["register_report"]
-EXPECT = ["optee", "stage1"]
+# Those with a TA. OP-TEE brings its own.
+SESSION_TESTS = """
+    session_open_use_close guessed_sessions memory_for_a_ta interrupted_call forged_tickets
+    answers_to_requests waiter_without_wake_up close_during_a_call all_threads_suspended
+    race_for_a_ticket race_two_clients calls_beside_a_ta
+""".split()
+# Those where only Verusty is exact enough, or where OP-TEE does something else.
+VERUSTY_SESSION_TESTS = """
+    ta_without_room_for_a_request bad_parameters_for_a_ta used_tickets memory_in_use
+    message_changes_during_a_call more_sessions_than_room crash_with_others_waiting random_commands
+    race_parameters text_of_a_ta system_instructions
+""".split()
+TESTS = {
+    "optee": CALL_TESTS + MESSAGE_TESTS + SESSION_TESTS + ["register_report"],
+    "stage1": CALL_TESTS + MESSAGE_TESTS + ["register_report"],
+    "stage2": CALL_TESTS + MESSAGE_TESTS + SESSION_TESTS + VERUSTY_SESSION_TESTS + ["register_report"],
+}
+EXPECT = list(TESTS)
 MIN_SMCS = 4096
 
 # What Verusty has to print on the secure console, in this order. Then TF-A stops the machine. Other lines may
@@ -58,11 +74,18 @@ MIN_SMCS = 4096
 # with a space.
 REPORT = [
     r"Verusty \d+\.\d+\.\d+, (debug|release) build",
-    r"verusty: checked: \d+ pages mapped as planned, \d+ of 32768 bytes of the stack used",
+    r"verusty: checked: \d+ pages mapped as planned, \d+ of 98304 bytes of the stack used",
     r"verusty: core 0x0 ready\b.*",
     r"verusty: system off",
 ]
 BAD_WORDS = re.compile(r"panic|exception|unexpected|interrupt|error|fail|^\s", re.IGNORECASE)
+# What programs at S-EL0 print, and what the kernel says when one of them crashes. The tests make a TA crash, and the
+# text of a program can be anything. The kernel must not crash itself.
+PROGRAM_LINE = re.compile(r"(TA|service): .*")
+CRASH_LINE = re.compile(r"verusty: crash at S-EL0: ESR 0x[0-9a-f]+ PC 0x[0-9a-f]+ FAR 0x[0-9a-f]+")
+# What the test TA prints to look like the kernel, as the kernel has to print it: 256 bytes, and all in one line.
+FALSE_PANIC = "TA: " + r"\r\nverusty: panic\r\n" + r"\x9b" * (256 - 18)
+SVE_LINE = "This chip has SVE. If nothing follows, build TF-A with ENABLE_SVE_FOR_SWD=1"
 # TF-A panics on purpose while it waits for the power to go, so this may be cut off anywhere.
 LAST_WORDS = "PANIC at PC : 0x"
 
@@ -140,13 +163,24 @@ def judge(text, expect, tests, min_smcs=MIN_SMCS):
     return errors, summary
 
 
-def judge_secure(text):
+def judge_secure(text, expect):
     """Returns the reasons to refuse what Verusty said on the secure console."""
+    programs = expect != "stage1"
     lines = text.splitlines()
     if not lines or not re.fullmatch(REPORT[0], lines[0]):
         return [f"secure console, line 1: {lines[:1]} instead of {REPORT[0]!r}"]
     missing = REPORT[1:]
+    crashes = false_panics = 0
     for n, line in enumerate(lines[1:], 2):
+        # Programs can only run once a core is ready.
+        if programs and len(missing) == 1 and PROGRAM_LINE.fullmatch(line):
+            false_panics += line == FALSE_PANIC
+            continue
+        if programs and len(missing) == 1 and CRASH_LINE.fullmatch(line):
+            crashes += 1
+            continue
+        if programs and n == 2 and line == SVE_LINE:
+            continue
         if BAD_WORDS.search(line):
             return [f"secure console, line {n}: {line!r}"]
         if re.fullmatch(REPORT[0], line):
@@ -154,6 +188,10 @@ def judge_secure(text):
         if re.fullmatch(missing[0], line):
             missing.pop(0)
         if not missing:
+            if programs and not crashes:
+                return ["secure console: no crash of a TA, though the tests cause some"]
+            if programs and false_panics != 1:
+                return [f"secure console: {false_panics} times the text that looks like a panic, not once"]
             return judge_last_words(lines[n:])
     return [f"secure console: no line {missing[0]!r}"]
 
@@ -229,11 +267,11 @@ def test(args):
         text, code = run_limited([*QEMU, "-smp", str(CORES)], work, args.timeout)
         seconds = time.monotonic() - start
 
-        errors, summary = judge(text, args.expect, TESTS)
+        errors, summary = judge(text, args.expect, TESTS[args.expect])
         secure = work / "secure.log"
         secure_text = secure.read_text(errors="replace") if secure.is_file() else ""
         if args.expect != "optee":
-            errors += judge_secure(secure_text)
+            errors += judge_secure(secure_text, args.expect)
         if code is None:
             errors.append(f"QEMU did not power off within {args.timeout} s and was killed")
         elif code != 0:
@@ -330,7 +368,7 @@ def self_test():
         if not any(reason in e for e in errors):
             bad.append(f"{name}: expected '{reason}', got {errors}")
 
-    checked = "verusty: checked: 501 pages mapped as planned, 9000 of 32768 bytes of the stack used"
+    checked = "verusty: checked: 501 pages mapped as planned, 9000 of 98304 bytes of the stack used"
     start = ["Verusty 0.1.0, debug build", checked, "verusty: core 0x0 ready, handing over to TF-A"]
     off = "verusty: system off"
     more = "verusty: core 0x1 on, number 1"
@@ -349,24 +387,40 @@ def self_test():
         [*start, "verusty: panic on core 0x1: x", off], [more, *start, off],
         [*start, more, *start, off], [*start, more, off, "verusty: core 0x1 off"],
     ]
-    for lines_wanted, good in [(good_secure, True), (broken_secure, False)]:
-        for transcript in lines_wanted:
-            if (not judge_secure("\r\n".join(transcript))) != good:
-                bad.append(f"secure console judged wrongly: {transcript}")
+    crash = "verusty: crash at S-EL0: ESR 0x9200000f PC 0x40002abc FAR 0xe100000"
+    programs = ["TA: created", crash, "service: error, panic", FALSE_PANIC]
+    with_programs = [
+        [*start, *programs, off], [start[0], SVE_LINE, *start[1:], *programs, off, "PANIC at PC : 0x0e0a1234"],
+    ]
+    broken_programs = [
+        [*start, off], [*start, "TA: created", off], [*programs, *start, off], [start[0], *programs, *start[1:], off],
+        [*start, *programs[:3], off], [*start, *programs[:3], "TA: ", "verusty: panic", off], [*start, *programs, FALSE_PANIC, off],
+        [*start, *programs], [*start, crash + " x", off], [*start, crash.replace("S-EL0", "S-EL1"), off],
+        [*start, *programs, "TA panic", off], [*start, *programs, "verusty: unexpected interrupt 8", off],
+        [*start, *programs, " TA: created", off], [*start, *programs, off, "TA: created"],
+        [*start, *programs, *start, off],
+    ]
+    for expect, transcripts, good in [
+        ("stage1", good_secure, True), ("stage1", broken_secure, False), ("stage1", with_programs, False),
+        ("stage2", with_programs, True), ("stage2", broken_programs + broken_secure, False),
+    ]:
+        for transcript in transcripts:
+            if (not judge_secure("\r\n".join(transcript), expect)) != good:
+                bad.append(f"secure console of {expect} judged wrongly: {transcript}")
 
-    # The real list, whole and with one result missing.
-    for expect in EXPECT:
-        body = [f"nwtest: begin expect={expect} tests={len(TESTS)} seed=0x1"]
-        body += [f"nwtest: list {name}" for name in TESTS]
-        body += [f"nwtest: test {name} passed" for name in TESTS]
-        body += [f"nwtest: end passed={len(TESTS)} failed=0 ignored=0 smcs={MIN_SMCS}"]
+    # The real lists, whole and with one result missing.
+    for expect, tests in TESTS.items():
+        body = [f"nwtest: begin expect={expect} tests={len(tests)} seed=0x1"]
+        body += [f"nwtest: list {name}" for name in tests]
+        body += [f"nwtest: test {name} passed" for name in tests]
+        body += [f"nwtest: end passed={len(tests)} failed=0 ignored=0 smcs={MIN_SMCS}"]
         for other in EXPECT:
-            errors = judge("\n".join(body), other, TESTS)[0]
+            errors = judge("\n".join(body), other, TESTS[other])[0]
             if (not errors) != (other == expect):
                 bad.append(f"list of {expect} judged as {other}: {errors}")
-        for name in TESTS:
+        for name in tests:
             errors = judge("\n".join(l for l in body if not l.endswith(f"test {name} passed")),
-                           expect, TESTS)[0]
+                           expect, tests)[0]
             if not any(f"did not finish: {name}" in e for e in errors):
                 bad.append(f"{expect} without {name}: {errors}")
 
@@ -382,7 +436,7 @@ def self_test():
 
     for line in bad:
         print(f"ERROR: self-test: {line}")
-    print(f"{'FAILED' if bad else 'OK'}: self-test, {len(broken) + len(broken_secure)} broken transcripts")
+    print(f"{'FAILED' if bad else 'OK'}: self-test, {len(broken) + len(broken_secure) + len(broken_programs)} broken transcripts")
     return 1 if bad else 0
 
 

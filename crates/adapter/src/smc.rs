@@ -25,7 +25,7 @@ pub const COUNT: u32 = 13;
 
 pub const RETURN_OK: u32 = 0;
 pub const RETURN_ETHREAD_LIMIT: u32 = 1;
-/// Only if the kernel names a wrong core.
+/// Only if the kernel names a wrong core, or one that runs a TA.
 pub const RETURN_EBUSY: u32 = 2;
 pub const RETURN_ERESUME: u32 = 3;
 pub const RETURN_EBADADDR: u32 = 4;
@@ -49,7 +49,9 @@ pub const NSEC_CAP_UNIPROCESSOR: u32 = 1;
 pub const SEC_CAP_DYNAMIC_SHM: u32 = 1 << 2;
 /// Room for the message of an RPC follows each message, so no RPC has to ask for it.
 pub const SEC_CAP_RPC_ARG: u32 = 1 << 6;
-pub const CAPABILITIES: u32 = 0x44;
+/// A parameter of a TA can be NULL.
+pub const SEC_CAP_MEMREF_NULL: u32 = 1 << 4;
+pub const CAPABILITIES: u32 = 0x54;
 
 /// Only the low half of a register counts in the 32-bit calling convention.
 pub open spec fn low(x: u64) -> u32 {
@@ -147,12 +149,12 @@ pub fn fast_call(x: [u64; 8]) -> (r: [u32; 4])
     r
 }
 
-/// The two capabilities are all that we offer.
-proof fn capabilities_are_the_two()
+/// The three capabilities are all that we offer.
+proof fn capabilities_are_the_three()
     ensures
-        CAPABILITIES == SEC_CAP_DYNAMIC_SHM | SEC_CAP_RPC_ARG,
+        CAPABILITIES == SEC_CAP_DYNAMIC_SHM | SEC_CAP_MEMREF_NULL | SEC_CAP_RPC_ARG,
 {
-    assert(0x44u32 == (1u32 << 2) | (1u32 << 6)) by (bit_vector);
+    assert(0x54u32 == (1u32 << 2) | (1u32 << 4) | (1u32 << 6)) by (bit_vector);
 }
 
 } // verus!

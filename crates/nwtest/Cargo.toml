@@ -8,6 +8,8 @@ license.workspace = true
 [features]
 # Expect Verusty at stage 1: all fast calls, registered memory, no TA. Without it: the original OP-TEE.
 expect-stage1 = []
+# Expect Verusty at stage 2: the same, and the test TA.
+expect-stage2 = []
 
 [dependencies]
 aarch64-rt = { workspace = true, features = ["el1", "exceptions"] }

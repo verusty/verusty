@@ -10,7 +10,7 @@ use crate::tests::*;
 pub use crate::second_core::{race_message, race_page_list, race_two_callers};
 
 /// Pages that are not normal memory, or not pages.
-const NOT_NORMAL: [(&str, u64); 14] = [
+pub const NOT_NORMAL: [(&str, u64); 14] = [
     ("address 0", 0),
     ("flash", 0x0400_0000),
     ("a device", 0x0900_0000),
@@ -31,7 +31,7 @@ const COOKIE: u64 = 0xc001_e000_0000_0001;
 const OTHER_COOKIE: u64 = 0xc001_e000_0000_0002;
 
 /// Any UUID that no TA has.
-fn unknown_uuid(n: u8) -> [u8; 16] {
+pub fn unknown_uuid(n: u8) -> [u8; 16] {
     let mut uuid = *b"nwtest\x40\x00\x80\x00nobody";
     uuid[15] = n;
     uuid
@@ -53,6 +53,10 @@ pub fn open_session_device_pta() -> TestResult {
     good_open(Way::Arg)?;
     good_open(Way::RpcArg)?;
     if VERUSTY {
+        for way in [Way::Arg, Way::RpcArg] {
+            let got = put_and_send(way, GOOD, &Message::open(DEVICE_PTA));
+            judge(&"open the device PTA", got, Done(ITEM_NOT_FOUND), Same)?;
+        }
         return Ok(());
     }
     // With the real one, the list of devices ends up in the memory that we registered.
@@ -165,7 +169,7 @@ pub fn open_session_malformed() -> TestResult {
             Same,
         )?;
     }
-    // Memory that does not exist. Verusty refuses to open anyway, and need not look at it.
+    // Memory that does not exist. Stage 1 refuses to open anyway, and need not look at it.
     for param in [
         [ATTR_RMEM_IN, 0, PAGE, COOKIE],
         [0x9, SECURE, PAGE, 0],
@@ -176,7 +180,8 @@ pub fn open_session_malformed() -> TestResult {
         m.num_params = 3;
         m.params[2] = param;
         let name = format_args!("open with bad memory of type {:#x}", param[0]);
-        case(&name, Way::Arg, MESSAGE, &m, not_found, Is(bad))?;
+        let want = if STAGE1 { not_found } else { bad };
+        case(&name, Way::Arg, MESSAGE, &m, want, Is(bad))?;
     }
     Ok(())
 }
@@ -806,35 +811,41 @@ pub fn registered_message_place() -> TestResult {
     unregister(COOKIE)
 }
 
-/// 64 registrations, and 16384 pages in all. OP-TEE's limit is its heap.
+/// How many registrations there can be. OP-TEE's limit is its heap.
+const ENTRIES: u64 = if VERUSTY { 256 } else { 64 };
+/// Of these, only so many can have more than one page. The others are for messages.
+const LONG_ENTRIES: u64 = ENTRIES - 32;
+/// The pages of all registrations. Those of one page have `ENTRIES - LONG_ENTRIES` more.
+const POOL: u64 = 16384;
+
+/// Every entry of the table, with one page and with two, and all pages.
 pub fn register_until_full() -> TestResult {
     let full = Done(OUT_OF_MEMORY);
-    let name = "registration when 64 are there";
-    let mut got_last = false;
-    for n in 0..65 {
-        put_list(LISTS, pages(DATA + PAGE * (n % 16), 1));
-        let got = put_and_send(
-            Way::Arg,
-            MESSAGE,
-            &Message::register(LISTS, PAGE, COOKIE + n),
-        );
-        if n < 64 {
-            judge(&format_args!("registration {n}"), got, Done(SUCCESS), Same)?;
-        } else {
-            judge(&name, got, full, Is(Done(SUCCESS)))?;
-            got_last = got == Done(SUCCESS);
-        }
+    let try_register = |count: u64, cookie: u64| {
+        put_list(LISTS, pages(DATA + PAGE * (cookie % 16), count));
+        let m = Message::register(LISTS, count * PAGE, cookie);
+        put_and_send(Way::Arg, MESSAGE, &m)
+    };
+    for n in 0..ENTRIES {
+        judge(
+            &format_args!("registration {n}"),
+            try_register(1, COOKIE + n),
+            Done(SUCCESS),
+            Same,
+        )?;
     }
-    if got_last {
-        unregister(COOKIE + 64)?;
+    let got = try_register(1, COOKIE + ENTRIES);
+    judge(&"one more registration", got, full, Is(Done(SUCCESS)))?;
+    if got == Done(SUCCESS) {
+        unregister(COOKIE + ENTRIES)?;
     }
     // One goes, and there is room for one.
     unregister(COOKIE + 17)?;
     good_calls()?;
-    for n in (0..64).filter(|&n| n != 17) {
+    for n in (0..ENTRIES).filter(|&n| n != 17) {
         // Each is still the one that it was.
         let close = Message::new(CMD_CLOSE, &[]);
-        let at = DATA + PAGE * (n % 16);
+        let at = DATA + PAGE * ((COOKIE + n) % 16);
         let got = put_and_send(Way::Registered(COOKIE + n, 0), at, &close);
         judge(
             &format_args!("use of registration {n}"),
@@ -845,23 +856,44 @@ pub fn register_until_full() -> TestResult {
         unregister(COOKIE + n)?;
     }
 
+    if VERUSTY {
+        // Whoever fills the table with buffers leaves room for messages, without which no session could be closed.
+        for n in 0..LONG_ENTRIES {
+            let got = try_register(2, COOKIE + n);
+            judge(&format_args!("long {n}"), got, Done(SUCCESS), Same)?;
+        }
+        let got = try_register(2, COOKIE + LONG_ENTRIES);
+        judge(&"one more of two pages", got, full, Same)?;
+        for n in LONG_ENTRIES..ENTRIES {
+            let got = try_register(1, COOKIE + n);
+            judge(&format_args!("short {n}"), got, Done(SUCCESS), Same)?;
+        }
+        let got = try_register(1, COOKIE + ENTRIES);
+        judge(&"one more of one page", got, full, Same)?;
+        for n in 0..ENTRIES {
+            unregister(COOKIE + n)?;
+        }
+        good_calls()?;
+    }
+
     // All pages at once, twice, to see that they come back.
     for _ in 0..2 {
-        put_list(LISTS, pages(BIG, 16384));
-        let got = put_and_send(
-            Way::Arg,
-            MESSAGE,
-            &Message::register(LISTS, 16384 * PAGE, COOKIE),
-        );
-        judge(&"16384 pages", got, Done(SUCCESS), Any)?;
-        let more = Message::register(LISTS, PAGE, OTHER_COOKIE);
-        let other = put_and_send(Way::Arg, MESSAGE, &more);
-        judge(&"one page more", other, full, Any)?;
+        put_list(LISTS, pages(BIG, POOL));
+        let m = Message::register(LISTS, POOL * PAGE, COOKIE);
+        let got = put_and_send(Way::Arg, MESSAGE, &m);
+        judge(&"all pages", got, Done(SUCCESS), Any)?;
+        let two = try_register(2, OTHER_COOKIE);
+        judge(&"two pages more", two, full, Any)?;
+        if two == Done(SUCCESS) {
+            unregister(OTHER_COOKIE)?;
+        }
+        let one = try_register(1, OTHER_COOKIE);
+        judge(&"one page more", one, Done(SUCCESS), Any)?;
+        if one == Done(SUCCESS) {
+            unregister(OTHER_COOKIE)?;
+        }
         if got == Done(SUCCESS) {
             unregister(COOKIE)?;
-        }
-        if other == Done(SUCCESS) {
-            unregister(OTHER_COOKIE)?;
         }
         good_calls()?;
     }
@@ -930,10 +962,8 @@ pub fn more_calls_than_threads() -> TestResult {
 /// It keeps the registrations as well.
 struct Model {
     /// Cookie and pages.
-    live: [Option<(u64, u64)>; 64],
+    live: [Option<(u64, u64)>; ENTRIES as usize],
 }
-
-const POOL: u64 = 16384;
 
 impl Model {
     fn normal(page: u64) -> bool {
@@ -997,9 +1027,16 @@ impl Model {
                 *m = None;
             }
         }
+        // The random messages register so few that only the sums matter, not which pages of the pool are free.
         let used: u64 = self.live.iter().flatten().map(|m| m.1).sum();
+        let long = self.live.iter().flatten().filter(|m| m.1 > 1).count() as u64;
+        let room = if count > 1 {
+            used + count <= POOL && long < LONG_ENTRIES
+        } else {
+            used < POOL + ENTRIES - LONG_ENTRIES
+        };
         let slot = self.live.iter_mut().find(|m| m.is_none());
-        let Some(slot) = slot.filter(|_| used + count <= POOL) else {
+        let Some(slot) = slot.filter(|_| room) else {
             return Done(OUT_OF_MEMORY);
         };
         for n in 0..count {
@@ -1022,7 +1059,9 @@ pub fn random_messages() -> TestResult {
     const HOME: u64 = 0x40e;
     const HOME_AT: u64 = DATA + 0x20 * PAGE;
     register(HOME, 0, PAGE, pages(HOME_AT, 1))?;
-    let mut model = Model { live: [None; 64] };
+    let mut model = Model {
+        live: [None; ENTRIES as usize],
+    };
     model.live[0] = Some((HOME, 1));
     let mut random = Random(SEED);
     let mut differ = 0;

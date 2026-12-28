@@ -1,197 +1,62 @@
 //! Whole calls on the host, with normal memory that is only an array. The proofs cover more, but they are
 //! about the source. These run what the compiler made of it.
+mod common;
+use common::*;
 use verusty_adapter::config::*;
-use verusty_adapter::machine::{Adapter, Glue};
 use verusty_adapter::message::*;
-use verusty_adapter::ram::{RamMap, Range};
+use verusty_adapter::ram::RamMap;
 use verusty_adapter::smc::*;
-use verusty_adapter::window::{Window, ADDRESS, NON_SECURE, READ_ONLY, VALID};
+use verusty_adapter::step::Next;
 
-const SECURE: Range = Range {
-    start: 0x0e00_0000,
-    end: 0x0f00_0000,
-};
-const RAM_START: u64 = 0x4000_0000;
-const RAM_PAGES: usize = 40;
-/// Any page will do: the fake memory has no secure side.
-const LEAF_AT: u64 = 0x0e10_0000;
-const OK: [u32; 4] = [RETURN_OK, 0, 0, 0];
-
-type Page = [u64; PAGE_WORDS];
-
-/// Normal memory, and Linux on another core.
-struct Fake {
-    memory: Vec<Page>,
-    /// The entry that the hardware uses: the one that the last `sync` saw.
-    remembered: u64,
-    /// Page, offset and number of words.
-    reads: Vec<(u64, usize, usize)>,
-    writes: Vec<(u64, usize, usize)>,
-    /// Runs after each read, with the number of the page, as if Linux wrote just then.
-    after_read: fn(&mut Vec<Page>, usize),
-}
-
-impl Fake {
-    fn new() -> Self {
-        Fake {
-            memory: vec![[0; PAGE_WORDS]; RAM_PAGES],
-            remembered: 0,
-            reads: vec![],
-            writes: vec![],
-            after_read: |_, _| {},
-        }
-    }
-
-    fn entry(&mut self, window: &Window) -> u64 {
-        let e = self.remembered;
-        assert_eq!(e, window.leaf()[0]);
-        assert!(e & VALID != 0 && e & NON_SECURE != 0);
-        e
-    }
-
-    fn page(&mut self, address: u64) -> &mut Page {
-        &mut self.memory[((address - RAM_START) / PAGE) as usize]
-    }
-}
-
-impl Glue for Fake {
-    fn sync(&mut self, window: &Window) {
-        let e = window.leaf()[0];
-        // Between two pages the hardware has to see that there is none.
-        assert!(e & VALID == 0 || self.remembered & VALID == 0);
-        self.remembered = e;
-    }
-
-    fn read(&mut self, window: &Window, offset: usize, words: usize, into: &mut Page) {
-        let page = self.entry(window) & ADDRESS;
-        self.reads.push((page, offset, words));
-        into[..words].copy_from_slice(&self.page(page)[offset / 8..][..words]);
-        (self.after_read)(&mut self.memory, ((page - RAM_START) / PAGE) as usize);
-    }
-
-    fn write(&mut self, window: &Window, offset: usize, words: usize, from: &Page) {
-        let e = self.entry(window);
-        assert_eq!(e & READ_ONLY, 0);
-        self.writes.push((e & ADDRESS, offset, words));
-        self.page(e & ADDRESS)[offset / 8..][..words].copy_from_slice(&from[..words]);
-    }
-}
-
-struct Machine {
-    adapter: Box<Adapter>,
-    linux: Fake,
-}
-
-fn page(i: usize) -> u64 {
-    RAM_START + i as u64 * PAGE
-}
-
-/// Where the tests put their message.
-const MESSAGE: usize = 0;
-
-impl Machine {
-    fn new() -> Self {
-        let mut map = RamMap::new(SECURE);
-        assert!(map.add(RAM_START, RAM_PAGES as u64 * PAGE));
-        let mut adapter = Box::new(Adapter::empty());
-        assert!(adapter.start(map, LEAF_AT));
-        Machine {
-            adapter,
-            linux: Fake::new(),
-        }
-    }
-
-    /// One call. Whatever it was, no page may be left in the window.
-    fn smc(&mut self, x: [u64; 8]) -> [u32; 4] {
-        self.linux.reads.clear();
-        self.linux.writes.clear();
-        let r = self.adapter.call(1, x, &mut self.linux);
-        assert_eq!(self.adapter.window().leaf(), &[0; PAGE_WORDS]);
-        assert_eq!(self.linux.remembered, 0);
-        r
-    }
-
-    fn call_at(&mut self, function: u32, address: u64) -> [u32; 4] {
-        let (high, low) = (address >> 32, address & 0xffff_ffff);
-        self.smc([function as u64, high, low, 0, 0, 0, 0, 0])
-    }
-
-    /// Sends a message, and returns `ret`.
-    fn send(&mut self, message: &[u64]) -> u32 {
-        self.linux.memory[MESSAGE] = [0x5555_5555_5555_5555; PAGE_WORDS];
-        self.linux.memory[MESSAGE][..message.len()].copy_from_slice(message);
-        assert_eq!(self.call_at(CALL_WITH_ARG, page(MESSAGE)), OK);
-        let words = self.linux.memory[MESSAGE];
-        assert_eq!(self.linux.writes, [(page(MESSAGE), 8, ANSWER_WORDS)]);
-        assert_eq!(words[0], message[0]);
-        assert_eq!(words[1] >> 32, message[1] >> 32);
-        assert_eq!(words[2] as u32, message[2] as u32);
-        assert_eq!(words[3], message[3] >> 32 << 32 | TEE_ORIGIN_TEE as u64);
-        assert_eq!(words[4..message.len()], message[4..]);
-        (words[2] >> 32) as u32
-    }
-
-    /// `list` is the address of the list and the offset.
-    fn register(&mut self, cookie: u64, list: u64, size: u64) -> u32 {
-        self.send(&message(
-            CMD_REGISTER_SHM,
-            &[[ATTR_PAGE_LIST, list, size, cookie]],
-        ))
-    }
-
-    fn unregister(&mut self, cookie: u64) -> u32 {
-        self.send(&message(
-            CMD_UNREGISTER_SHM,
-            &[[ATTR_RMEM_INPUT, 0, 0, cookie]],
-        ))
-    }
-}
-
-fn message(cmd: u32, params: &[[u64; 4]]) -> Vec<u64> {
-    let mut m = vec![
-        cmd as u64 | 0x77 << 32,
-        0x1234 | 0x99 << 32,
-        0x66,
-        (params.len() as u64) << 32,
-    ];
-    m.extend(params.iter().flatten());
-    m
-}
+/// Nobody has a TA with this one.
+const NO_TA: [u64; 2] = [0x5340_dede_88a6_1170, 0xb813_df4d_3c7b_a9a6];
 
 fn open(params: &[[u64; 4]]) -> Vec<u64> {
-    let mut all = vec![
-        [
-            ATTR_SESSION,
-            0x5340_dede_88a6_1170,
-            0xb813_df4d_3c7b_a9a5,
-            0,
-        ],
-        [ATTR_SESSION, 0, 0, 0],
-    ];
-    all.extend(params);
-    message(CMD_OPEN_SESSION, &all)
+    open_of(NO_TA, params)
 }
 
 #[test]
 fn nothing_is_known_before_start() {
-    let mut adapter = Adapter::empty();
-    let mut fake = Fake::new();
+    let mut m = Machine::off();
     for function in [CALL_WITH_ARG, RETURN_FROM_RPC, 0, u32::MAX] {
         let x = [function as u64, 0, RAM_START, 0, 0, 0, 0, 0];
-        assert_eq!(
-            adapter.call(0, x, &mut fake),
-            [RETURN_UNKNOWN_FUNCTION, 0, 0, 0]
-        );
+        assert_eq!(m.smc(x), [RETURN_UNKNOWN_FUNCTION, 0, 0, 0]);
     }
 }
 
 #[test]
 fn starts_once_and_only_with_a_page() {
-    let mut adapter = Adapter::empty();
-    assert!(!adapter.start(RamMap::new(SECURE), LEAF_AT + 8));
-    assert!(!adapter.start(RamMap::new(SECURE), 1 << 48));
-    assert!(adapter.start(RamMap::new(SECURE), LEAF_AT));
-    assert!(!adapter.start(RamMap::new(SECURE), LEAF_AT));
+    for bad in [LEAF_AT + 8, 1 << 48] {
+        let mut m = Machine::off();
+        assert!(!start(&mut m.adapter, bad, &mut m.pool));
+        assert!(start(&mut m.adapter, LEAF_AT, &mut m.pool));
+        assert!(!start(&mut m.adapter, LEAF_AT, &mut m.pool));
+    }
+    // Tables, pool or programs in the wrong place. This is for good, and Linux finds nobody.
+    let image = (0x0e50_0000, 0x0e51_0000);
+    for (tables, pool, kernel, image) in [
+        (TABLES_AT + 8, POOL_AT, 3, image),
+        (TABLES_AT, TABLES_AT, 3, image),
+        (TABLES_AT, 0, 3, image),
+        (TABLES_AT, POOL_AT, 1, image),
+        (TABLES_AT, POOL_AT, 3, (image.0 + PAGE, image.1)),
+    ] {
+        let mut m = Machine::off();
+        let map = RamMap::new(SECURE);
+        assert!(!m.adapter.start_all(
+            map,
+            LEAF_AT,
+            BUILT_IN,
+            tables,
+            pool,
+            kernel,
+            image,
+            &mut m.pool
+        ));
+        assert!(!start(&mut m.adapter, LEAF_AT, &mut m.pool));
+        let x = at(CALL_WITH_ARG, RAM_START);
+        assert_eq!(m.smc(x), [RETURN_UNKNOWN_FUNCTION, 0, 0, 0]);
+    }
 }
 
 #[test]
@@ -215,7 +80,7 @@ fn fast_calls() {
     assert_eq!(ask(GET_OS_REVISION, 0), [0, 1, 0, 0]);
     // The upper half of a register does not count.
     for a1 in [0, 1, 7 << 32] {
-        assert_eq!(ask(EXCHANGE_CAPABILITIES, a1), [0, 0x44, 0, 4]);
+        assert_eq!(ask(EXCHANGE_CAPABILITIES, a1), [0, 0x54, 0, 4]);
     }
     for a1 in [2, 3, u64::MAX] {
         assert_eq!(ask(EXCHANGE_CAPABILITIES, a1)[0], RETURN_ENOTAVAIL);
@@ -236,12 +101,14 @@ fn fast_calls() {
 }
 
 #[test]
-fn sessions_are_refused_in_good_form() {
+fn opens_and_others_are_refused_in_good_form() {
     let mut m = Machine::new();
     assert_eq!(m.send(&open(&[])), TEE_ERROR_ITEM_NOT_FOUND);
     // No session has a number.
     assert_eq!(m.linux.memory[MESSAGE][1] as u32, 0);
     assert_eq!(m.linux.reads, [(page(MESSAGE), 0, COPY_WORDS)]);
+    // The whole message goes back.
+    assert_eq!(m.linux.writes, [(page(MESSAGE), 8, 11)]);
     let good = [1, u64::MAX, u64::MAX, u64::MAX];
     assert_eq!(m.send(&open(&[good; 4])), TEE_ERROR_ITEM_NOT_FOUND);
     assert_eq!(m.send(&open(&[good; 5])), TEE_ERROR_BAD_PARAMETERS);
@@ -308,8 +175,10 @@ fn bad_addresses_and_functions() {
     // A core that does not exist.
     let x = [CALL_WITH_ARG as u64, 0, RAM_START, 0, 0, 0, 0, 0];
     for core in [CORES, usize::MAX] {
-        let r = m.adapter.call(core, x, &mut m.linux);
-        assert_eq!(r, [RETURN_EBUSY, 0, 0, 0]);
+        assert!(matches!(
+            m.enter(core, x),
+            Next::Return([RETURN_EBUSY, 0, 0, 0])
+        ));
     }
     assert!(m.linux.reads.is_empty() && m.linux.writes.is_empty() && m.linux.memory == before);
 }
@@ -340,22 +209,10 @@ fn malformed_headers() {
     }
 }
 
-/// A list of `total` pages over the pages `nodes`, as the driver of Linux makes it. The pages repeat.
-fn lay_list(m: &mut Machine, nodes: &[usize], total: usize) {
-    for (n, node) in nodes.iter().enumerate() {
-        for (i, word) in m.linux.memory[*node].iter_mut().enumerate() {
-            // What lies after the last entry must not matter.
-            let at = n * (PAGE_WORDS - 1) + i;
-            *word = if at < total { page(20 + at % 20) } else { 3 };
-        }
-        m.linux.memory[*node][PAGE_WORDS - 1] = nodes.get(n + 1).map_or(5, |next| page(*next));
-    }
-}
-
 #[test]
 fn memory_is_registered_used_and_unregistered() {
     let mut m = Machine::new();
-    lay_list(&mut m, &[1, 2, 3], 1200);
+    m.lay_list(&[1, 2, 3], 1200);
     let size = 1200 * PAGE - 0x100;
     assert_eq!(m.register(7, page(1) + 0x100, size), TEE_SUCCESS);
     let reads: Vec<u64> = m.linux.reads.iter().map(|r| r.0).collect();
@@ -383,7 +240,7 @@ fn memory_is_registered_used_and_unregistered() {
     };
     let not_found = TEE_ERROR_ITEM_NOT_FOUND as u64;
     assert_eq!(send(&mut m, 7, 0xf00, &open(&[])), (RETURN_OK, not_found));
-    assert_eq!(m.linux.writes, [(page(21), 8, 3)]);
+    assert_eq!(m.linux.writes, [(page(21), 8, 11)]);
     let last = size - 0x200;
     assert_eq!(send(&mut m, 7, last, &open(&[])), (RETURN_OK, not_found));
     for at in [
@@ -424,7 +281,7 @@ fn memory_is_registered_used_and_unregistered() {
 #[test]
 fn a_message_ends_with_its_memory() {
     let mut m = Machine::new();
-    lay_list(&mut m, &[1], 1);
+    m.lay_list(&[1], 1);
     // Room for the header, two parameters, and the second message with four.
     let needed = 32 + 2 * 32 + 160;
     m.linux.memory[20][0x100 / 8..][..12].copy_from_slice(&open(&[]));
@@ -448,20 +305,27 @@ fn a_message_ends_with_its_memory() {
 #[test]
 fn a_cookie_in_use_gets_the_new_memory() {
     let mut m = Machine::new();
-    lay_list(&mut m, &[1], 256);
-    for cookie in 1..=64 {
-        assert_eq!(m.register(cookie, page(1), 256 * PAGE), TEE_SUCCESS);
+    m.lay_list(&[1], 256);
+    for cookie in 1..=256 {
+        // 224 larger ones take all that these can have, 32 single pages the rest of the entries.
+        let pages = match cookie {
+            1..=223 => 73,
+            224 => 105,
+            _ => 1,
+        };
+        assert_eq!(m.register(cookie, page(1), pages * PAGE), TEE_SUCCESS);
     }
+    assert_eq!(m.register(257, page(1), PAGE), TEE_ERROR_OUT_OF_MEMORY);
     let x = |cookie: u64| [CALL_WITH_REGD_ARG as u64, 0, cookie, 0, 0, 0, 0, 0];
     m.linux.memory[25][..12].copy_from_slice(&open(&[]));
     m.linux.memory[20][..12].copy_from_slice(&open(&[]));
-    // All entries and the whole pool are in use, but the old one makes room.
+    // All entries are in use, but the old one makes room.
     m.linux.memory[2][0] = page(25);
     assert_eq!(m.register(9, page(2), PAGE), TEE_SUCCESS);
     assert_eq!(m.smc(x(9)), OK);
-    assert_eq!(m.linux.writes, [(page(25), 8, 3)]);
+    assert_eq!(m.linux.writes, [(page(25), 8, 11)]);
     assert_eq!(m.smc(x(8)), OK);
-    assert_eq!(m.linux.writes, [(page(20), 8, 3)]);
+    assert_eq!(m.linux.writes, [(page(20), 8, 11)]);
     // It is there once.
     assert_eq!(m.unregister(9), TEE_SUCCESS);
     assert_eq!(m.unregister(9), TEE_ERROR_BAD_PARAMETERS);
@@ -474,7 +338,7 @@ fn a_cookie_in_use_gets_the_new_memory() {
     // But not by a message that is wrong in itself.
     assert_eq!(m.register(6, page(1), 0), TEE_ERROR_BAD_PARAMETERS);
     assert_eq!(m.register(6, page(1), 65 << 20), TEE_ERROR_OUT_OF_MEMORY);
-    for cookie in (1..=64).filter(|c| ![7, 8, 9].contains(c)) {
+    for cookie in (1..=256).filter(|c| ![7, 8, 9].contains(c)) {
         assert_eq!(m.unregister(cookie), TEE_SUCCESS);
     }
 }
@@ -482,7 +346,7 @@ fn a_cookie_in_use_gets_the_new_memory() {
 #[test]
 fn malformed_registrations() {
     let mut m = Machine::new();
-    lay_list(&mut m, &[1, 2], 600);
+    m.lay_list(&[1, 2], 600);
     let list = page(1);
     let bad = TEE_ERROR_BAD_PARAMETERS;
     assert_eq!(m.register(0, list, PAGE), bad);
@@ -525,30 +389,62 @@ fn malformed_registrations() {
 #[test]
 fn a_list_in_a_circle_ends() {
     let mut m = Machine::new();
-    lay_list(&mut m, &[1], 511);
+    m.lay_list(&[1], 511);
     m.linux.memory[1][511] = page(1);
     assert_eq!(m.register(1, page(1), 64 << 20), TEE_SUCCESS);
     assert_eq!(m.linux.reads.len(), 1 + 33);
-    // The pool is full now.
-    assert_eq!(m.register(2, page(1), 1), TEE_ERROR_OUT_OF_MEMORY);
+    // Now there is room for single pages only.
+    let more = PAGE + 1;
+    assert_eq!(m.register(2, page(1), more), TEE_ERROR_OUT_OF_MEMORY);
+    assert_eq!(m.register(3, page(1), PAGE), TEE_SUCCESS);
     assert_eq!(m.unregister(1), TEE_SUCCESS);
-    assert_eq!(m.register(2, page(1), 1), TEE_SUCCESS);
+    assert_eq!(m.register(2, page(1), more), TEE_SUCCESS);
 }
 
 #[test]
-fn entries_run_out_and_come_back() {
+fn pages_run_out_and_come_back() {
     let mut m = Machine::new();
-    lay_list(&mut m, &[1], 256);
+    m.lay_list(&[1], 257);
     let size = 256 * PAGE;
     for cookie in 1..=64 {
         assert_eq!(m.register(cookie, page(1), size), TEE_SUCCESS);
     }
+    assert_eq!(m.register(65, page(1), 2 * PAGE), TEE_ERROR_OUT_OF_MEMORY);
+    // These are kept for single pages.
+    for cookie in 101..=132 {
+        assert_eq!(m.register(cookie, page(1), PAGE), TEE_SUCCESS);
+    }
     assert_eq!(m.register(65, page(1), PAGE), TEE_ERROR_OUT_OF_MEMORY);
     assert_eq!(m.unregister(9), TEE_SUCCESS);
-    // One entry is free, but the hole in the pool has only 256 pages.
+    // The hole has only 256 pages.
     assert_eq!(m.register(65, page(1), size + 1), TEE_ERROR_OUT_OF_MEMORY);
     assert_eq!(m.register(65, page(1), size), TEE_SUCCESS);
-    for cookie in (1..=65).filter(|c| *c != 9) {
+    for cookie in (1..=65).filter(|c| *c != 9).chain(101..=132) {
+        assert_eq!(m.unregister(cookie), TEE_SUCCESS);
+    }
+}
+
+/// Clients with larger buffers never take the last 32 entries, in which Linux's driver can register its messages.
+#[test]
+fn entries_run_out_and_come_back() {
+    let mut m = Machine::new();
+    m.lay_list(&[1], 2);
+    let long = PAGE + 1;
+    for cookie in 1..=224 {
+        assert_eq!(m.register(cookie, page(1), long), TEE_SUCCESS);
+    }
+    assert_eq!(m.register(225, page(1), long), TEE_ERROR_OUT_OF_MEMORY);
+    for cookie in 225..=256 {
+        assert_eq!(m.register(cookie, page(1), PAGE), TEE_SUCCESS);
+    }
+    assert_eq!(m.register(257, page(1), PAGE), TEE_ERROR_OUT_OF_MEMORY);
+    // The entry of a single page is for one of these again, and that of a larger one for both.
+    assert_eq!(m.unregister(225), TEE_SUCCESS);
+    assert_eq!(m.register(257, page(1), long), TEE_ERROR_OUT_OF_MEMORY);
+    assert_eq!(m.register(257, page(1), PAGE), TEE_SUCCESS);
+    assert_eq!(m.unregister(224), TEE_SUCCESS);
+    assert_eq!(m.register(224, page(1), long), TEE_SUCCESS);
+    for cookie in (1..=257).filter(|c| *c != 225) {
         assert_eq!(m.unregister(cookie), TEE_SUCCESS);
     }
 }
@@ -557,7 +453,7 @@ fn entries_run_out_and_come_back() {
 #[test]
 fn a_message_that_changes_counts_as_it_was_read() {
     let mut m = Machine::new();
-    lay_list(&mut m, &[1, 2], 600);
+    m.lay_list(&[1, 2], 600);
     m.linux.after_read = |memory, i| memory[i] = [u64::MAX; PAGE_WORDS];
     let words = message(
         CMD_REGISTER_SHM,
@@ -623,7 +519,7 @@ fn random_calls() {
                 &[[ATTR_PAGE_LIST, page(1), 600 * PAGE, 1 + pick() % 3]],
             );
             m.linux.memory[MESSAGE][..8].copy_from_slice(&good);
-            lay_list(&mut m, &[1, 2], 600);
+            m.lay_list(&[1, 2], 600);
         }
         let function =
             [CALL_WITH_ARG, CALL_WITH_RPC_ARG, CALL_WITH_REGD_ARG][random() as usize % 3];

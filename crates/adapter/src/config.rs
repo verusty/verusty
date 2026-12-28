@@ -3,14 +3,14 @@ use vstd::prelude::*;
 
 verus! {
 
-/// As many as TF-A supports on this platform.
-pub const CORES: usize = 32;
-/// Linux learns this number and keeps to it.
-pub const THREADS: usize = 8;
-/// Registrations at one time.
-pub const MEMORIES: usize = 64;
-/// Pages of all registrations together: 64 MB.
-pub const POOL_PAGES: usize = 16384;
+pub use verusty_calls::calls::{CORES, MEMORIES, THREADS};
+
+/// Pages of all registrations of more than one page together: 64 MB. So also the most that one can have.
+pub const MOST_PAGES: usize = 16384;
+/// So many registrations, of one page each, always find an entry and room, whatever larger ones there are. Linux's
+/// driver keeps its messages in single pages. If it cannot register one, it may lose a session for good, see ADAPTER.md.
+pub const KEPT: usize = 32;
+pub const POOL_PAGES: usize = MOST_PAGES + KEPT;
 /// Ranges of normal memory in the device tree.
 pub const RAMS: usize = 8;
 

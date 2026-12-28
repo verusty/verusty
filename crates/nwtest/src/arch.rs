@@ -4,6 +4,7 @@
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::mem::offset_of;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// General registers around an SMC. The assembly relies on x being first.
 #[repr(C, align(16))]
@@ -12,7 +13,6 @@ pub struct Regs {
     /// x0 to x30
     pub x: [u64; 31],
     pub sp_el0: u64,
-    pub v: [[u64; 2]; 32],
     pub fpcr: u64,
     pub fpsr: u64,
 }
@@ -21,9 +21,26 @@ impl Regs {
     pub const ZERO: Self = Regs {
         x: [0; 31],
         sp_el0: 0,
-        v: [[0; 2]; 32],
         fpcr: 0,
         fpsr: 0,
+    };
+}
+
+/// The registers of SVE, one after the other. How long they are is chosen before each SMC, up to 2048 bits, and
+/// what is behind the last one means nothing. The low 128 bits of z0 to z31 are v0 to v31.
+#[repr(C, align(16))]
+struct Vectors {
+    p: [u64; 16 * 4],
+    ffr: [u64; 4],
+    // Last, since the assembly can only add small numbers.
+    z: [u64; 32 * 32],
+}
+
+impl Vectors {
+    const ZERO: Self = Vectors {
+        p: [0; 16 * 4],
+        ffr: [0; 4],
+        z: [0; 32 * 32],
     };
 }
 
@@ -31,6 +48,8 @@ impl Regs {
 struct Probe {
     after: Regs,
     before: Regs,
+    vectors_after: Vectors,
+    vectors_before: Vectors,
     sp_before: u64,
     sp_after: u64,
 }
@@ -43,6 +62,8 @@ unsafe impl Sync for ProbeCell {}
 static PROBE: ProbeCell = ProbeCell(UnsafeCell::new(Probe {
     after: Regs::ZERO,
     before: Regs::ZERO,
+    vectors_after: Vectors::ZERO,
+    vectors_before: Vectors::ZERO,
     sp_before: 0,
     sp_after: 0,
 }));
@@ -53,6 +74,7 @@ unsafe extern "C" fn smc_all_registers() {
     naked_asm!(
         ".arch_extension fp",
         ".arch_extension simd",
+        ".arch_extension sve",
         "stp     x29, x30, [sp, #-112]!",
         "stp     x19, x20, [sp, #16]",
         "stp     x21, x22, [sp, #32]",
@@ -65,24 +87,21 @@ unsafe extern "C" fn smc_all_registers() {
         "mov     x10, sp",
         "str     x10, [x9, #{sp_before}]",
         "add     x30, x9, #{before}",
-        "add     x10, x30, #{v}",
-        "ldp     q0, q1, [x10], #32",
-        "ldp     q2, q3, [x10], #32",
-        "ldp     q4, q5, [x10], #32",
-        "ldp     q6, q7, [x10], #32",
-        "ldp     q8, q9, [x10], #32",
-        "ldp     q10, q11, [x10], #32",
-        "ldp     q12, q13, [x10], #32",
-        "ldp     q14, q15, [x10], #32",
-        "ldp     q16, q17, [x10], #32",
-        "ldp     q18, q19, [x10], #32",
-        "ldp     q20, q21, [x10], #32",
-        "ldp     q22, q23, [x10], #32",
-        "ldp     q24, q25, [x10], #32",
-        "ldp     q26, q27, [x10], #32",
-        "ldp     q28, q29, [x10], #32",
-        "ldp     q30, q31, [x10], #32",
-        "ldp     x11, x12, [x10]",
+        "adrp    x10, {probe} + {vectors_before}",
+        "add     x10, x10, :lo12:{probe} + {vectors_before}",
+        "add     x11, x10, #{ffr}",
+        "ldr     p0, [x11]",
+        "wrffr   p0.b",
+        "add     x11, x10, #{p}",
+        ".irp    n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+        "ldr     p\\n, [x11, #\\n, mul vl]",
+        ".endr",
+        "add     x12, x10, #{z}",
+        ".irp    n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+        "ldr     z\\n, [x12, #\\n, mul vl]",
+        ".endr",
+        "ldr     x11, [x30, #{fpcr}]",
+        "ldr     x12, [x30, #{fpsr}]",
         "msr     fpcr, x11",
         "msr     fpsr, x12",
         "ldr     x10, [x30, #{sp_el0}]",
@@ -128,26 +147,23 @@ unsafe extern "C" fn smc_all_registers() {
         "stp     x0, x1, [x30, #240]",
         "mov     x0, sp",
         "str     x0, [x30, #{sp_after}]",
-        "add     x10, x30, #{v}",
-        "stp     q0, q1, [x10], #32",
-        "stp     q2, q3, [x10], #32",
-        "stp     q4, q5, [x10], #32",
-        "stp     q6, q7, [x10], #32",
-        "stp     q8, q9, [x10], #32",
-        "stp     q10, q11, [x10], #32",
-        "stp     q12, q13, [x10], #32",
-        "stp     q14, q15, [x10], #32",
-        "stp     q16, q17, [x10], #32",
-        "stp     q18, q19, [x10], #32",
-        "stp     q20, q21, [x10], #32",
-        "stp     q22, q23, [x10], #32",
-        "stp     q24, q25, [x10], #32",
-        "stp     q26, q27, [x10], #32",
-        "stp     q28, q29, [x10], #32",
-        "stp     q30, q31, [x10], #32",
+        "adrp    x10, {probe} + {vectors_after}",
+        "add     x10, x10, :lo12:{probe} + {vectors_after}",
+        "add     x12, x10, #{z}",
+        ".irp    n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+        "str     z\\n, [x12, #\\n, mul vl]",
+        ".endr",
+        "add     x11, x10, #{p}",
+        ".irp    n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+        "str     p\\n, [x11, #\\n, mul vl]",
+        ".endr",
+        "rdffr   p0.b",
+        "add     x11, x10, #{ffr}",
+        "str     p0, [x11]",
         "mrs     x11, fpcr",
         "mrs     x12, fpsr",
-        "stp     x11, x12, [x10]",
+        "str     x11, [x30, #{fpcr}]",
+        "str     x12, [x30, #{fpsr}]",
         // Go on with the old stack even if the SMC changed SP, so that it can be reported.
         "ldr     x0, [x30, #{sp_before}]",
         "mov     sp, x0",
@@ -159,6 +175,7 @@ unsafe extern "C" fn smc_all_registers() {
         "ldp     x19, x20, [sp, #16]",
         "ldp     x29, x30, [sp], #112",
         "ret",
+        ".arch_extension nosve",
         ".arch_extension nosimd",
         ".arch_extension nofp",
         probe = sym PROBE,
@@ -166,15 +183,22 @@ unsafe extern "C" fn smc_all_registers() {
         sp_before = const offset_of!(Probe, sp_before),
         sp_after = const offset_of!(Probe, sp_after),
         sp_el0 = const offset_of!(Regs, sp_el0),
-        v = const offset_of!(Regs, v),
+        fpcr = const offset_of!(Regs, fpcr),
+        fpsr = const offset_of!(Regs, fpsr),
+        vectors_before = const offset_of!(Probe, vectors_before),
+        vectors_after = const offset_of!(Probe, vectors_after),
+        p = const offset_of!(Vectors, p),
+        ffr = const offset_of!(Vectors, ffr),
+        z = const offset_of!(Vectors, z),
     )
 }
 
 /// System registers around an SMC. For each: its name; the value to write, made from a pattern; the
 /// bits to compare. Those without a value keep what they have.
 ///
-/// The MMU, pointer authentication and the timers are off here, so the patterns have no effect. TF-A
-/// saves some of these registers; the timers and the keys are kept by nobody, so BL32 must not touch them.
+/// The MMU, pointer authentication and the timers are off here, so the patterns have no effect, but for the virtual
+/// timer, see `interrupt_after`. TF-A saves some of these registers; the timers, the keys, ZCR_EL1 and PMUSERENR_EL0
+/// are kept by nobody else, so BL32 must not change them.
 ///
 /// Not through `arm-sysregs`: it has no accessor for the upper half of the APGA key.
 macro_rules! system_registers {
@@ -213,13 +237,23 @@ macro_rules! system_registers {
 
 const ALL: u64 = u64::MAX;
 system_registers! {
-    "CNTV_CVAL_EL0", "cntv_cval_el0" = |p| p, ALL;
+    "CNTV_CVAL_EL0", "cntv_cval_el0" = |p| match ALARM.load(Relaxed) {
+        0 => p,
+        ticks => counter() + ticks,
+    }, ALL;
     "CNTP_CVAL_EL0", "cntp_cval_el0" = |p| p, ALL;
     // Disabled and masked. The status bit has no meaning then.
-    "CNTV_CTL_EL0", "cntv_ctl_el0" = |_| 2, 3;
+    "CNTV_CTL_EL0", "cntv_ctl_el0" = |_| if ALARM.load(Relaxed) == 0 { 2 } else { 1 }, 3;
     "CNTP_CTL_EL0", "cntp_ctl_el0" = |_| 2, 3;
     // EL0 may use the counters and timers, no event stream.
     "CNTKCTL_EL1", "cntkctl_el1" = |_| 0x303, ALL;
+    // The length of the registers of SVE, in units of 128 bits and one less. Mostly 256 bits, since more take longer.
+    "ZCR_EL1", "s3_0_c1_c2_0" = |p| match (p >> 16) % 16 { 0 => 15, 1 => 0, _ => 1 }, ALL;
+    // What EL0 may do with the performance counters.
+    "PMUSERENR_EL0", "pmuserenr_el0" = |p| (p >> 16) % 16, 0x7f;
+    // TDCC: whether EL0 may use the channel to a debugger. The secure world has a value of its own, so that TF-A has to
+    // exchange it.
+    "MDSCR_EL1", "mdscr_el1" = |p| ((p >> 16) % 2) << 12, 1 << 12;
     "APIAKeyLo_EL1", "s3_0_c2_c1_0" = |p| p, ALL;
     "APIAKeyHi_EL1", "s3_0_c2_c1_1" = |p| p, ALL;
     "APIBKeyLo_EL1", "s3_0_c2_c1_2" = |p| p, ALL;
@@ -246,28 +280,153 @@ system_registers! {
 
 pub struct After {
     pub regs: Regs,
+    /// Bit n: zn is not what it was, and the same for p0 to p15. Then FFR.
+    pub z_changed: u32,
+    pub p_changed: u32,
+    pub ffr_changed: bool,
     pub sp_kept: bool,
     /// In the order of SYSTEM_NAMES.
     pub system_before: [u64; SYSTEM_NAMES.len()],
     pub system: [u64; SYSTEM_NAMES.len()],
 }
 
-/// One SMC with these registers, and with system registers made from `system_pattern`.
-pub fn smc(before: &Regs, system_pattern: impl Fn(u32) -> u64) -> After {
+/// One SMC with these registers, with system registers made from `system_pattern`, and with those of SVE from
+/// `vector_pattern`.
+pub fn smc(
+    before: &Regs,
+    system_pattern: impl Fn(u32) -> u64,
+    vector_pattern: impl Fn(u32) -> u64,
+) -> After {
+    // First this, since it sets the length of the others.
     let system_before = prepare_system(system_pattern);
     // SAFETY: the assembly saves what Rust needs. What the secure world does with our memory is
-    // what we are here to test.
+    // what we are here to test. Only this function uses PROBE, see there.
     unsafe {
-        let p = PROBE.0.get();
-        (*p).before = *before;
+        let p = &mut *PROBE.0.get();
+        let bytes = vector_bytes();
+        let words = bytes / 8;
+        for (n, word) in p.vectors_before.z.iter_mut().enumerate().take(32 * words) {
+            *word = vector_pattern(n as u32);
+        }
+        for (n, word) in p.vectors_before.p.iter_mut().enumerate().take(2 * words) {
+            *word = vector_pattern(!(n as u32));
+        }
+        // Only the first bits may be set.
+        let set = vector_pattern(0) % (bytes as u64 + 1);
+        for (n, word) in p.vectors_before.ffr.iter_mut().enumerate() {
+            let bits = set.saturating_sub(64 * n as u64).min(64);
+            *word = u64::MAX.checked_shr(64 - bits as u32).unwrap_or(0);
+        }
+        p.before = *before;
+        wait_for_alarm_at_once();
         smc_all_registers();
+        let system = read_system();
+        stop_alarm();
+        // Not through `p`, which the assembly does not know.
+        let p = &*PROBE.0.get();
+        // The words of register n, if each has `size` bytes. Those of p can be shorter than a word.
+        let changed = |before: &[u64], after: &[u64], size: usize, count: usize| {
+            (0..count).fold(0u32, |mask, n| {
+                let same = if size >= 8 {
+                    let at = size / 8 * n..size / 8 * (n + 1);
+                    before[at.clone()] == after[at]
+                } else {
+                    let at = |all: &[u64]| {
+                        all[n * size / 8] >> (8 * (n * size % 8)) & ((1 << (8 * size)) - 1)
+                    };
+                    at(before) == at(after)
+                };
+                mask | (!same as u32) << n
+            })
+        };
+        let (old, new) = (&p.vectors_before, &p.vectors_after);
         After {
-            regs: (*p).after,
-            sp_kept: (*p).sp_before == (*p).sp_after,
+            regs: p.after,
+            z_changed: changed(&old.z, &new.z, bytes, 32),
+            p_changed: changed(&old.p, &new.p, bytes / 8, 16),
+            ffr_changed: changed(&old.ffr, &new.ffr, bytes / 8, 1) != 0,
+            sp_kept: p.sp_before == p.sp_after,
             system_before,
-            system: read_system(),
+            system,
         }
     }
+}
+
+/// How long a register z0 to z31 is now.
+fn vector_bytes() -> usize {
+    let bytes: usize;
+    // SAFETY: reads a constant of the processor's state.
+    unsafe { asm!(".arch_extension sve", "rdvl {}, #1", ".arch_extension nosve", out(reg) bytes) };
+    bytes
+}
+
+/// Lets this core use SVE, which QEMU's processor has. Without it the program ends here, with an exception.
+pub fn enable_vectors() {
+    // SAFETY: Rust code of this target uses no such registers.
+    unsafe {
+        asm!("mrs {x}, cpacr_el1", "orr {x}, {x}, #(3 << 16)", "msr cpacr_el1, {x}", "isb", x = out(reg) _)
+    };
+}
+
+/// After so many ticks an interrupt stops each call that is still running. 0: never.
+static ALARM: AtomicU64 = AtomicU64::new(0);
+
+/// From now on the virtual timer runs during each SMC, for so many microseconds. The interrupts stay masked here, so
+/// one that comes is never taken, and it goes away when the timer stops after the call. But it stops a TA.
+///
+/// 0 is an interrupt that is there already when the call begins, so a TA is stopped at its first instruction. `None`
+/// stops all that again. The GIC is set up at the first use. A crate for it would need older versions of two
+/// crates that we have already, for these few registers.
+pub fn interrupt_after(microseconds: Option<u64>) {
+    const DISTRIBUTOR: u64 = 0x0800_0000;
+    /// Of the first core: the frame for its own interrupts.
+    const REDISTRIBUTOR: u64 = 0x080b_0000;
+    const TIMER: u64 = 27;
+    let Some(microseconds) = microseconds else {
+        ALARM.store(0, Relaxed);
+        return;
+    };
+    // SAFETY: registers of the interrupt controller of QEMU's machine, as the manual of GICv3 describes them. TF-A
+    // has woken it up. This core has interrupts masked, so nothing changes for this program.
+    unsafe {
+        let distributor = DISTRIBUTOR as *mut u32;
+        // Non-secure group 1 on, with affinity routing.
+        distributor.write_volatile(distributor.read_volatile() | 0x12);
+        ((REDISTRIBUTOR + 0x400 + TIMER) as *mut u8).write_volatile(0x80);
+        ((REDISTRIBUTOR + 0x100) as *mut u32).write_volatile(1 << TIMER);
+        asm!(
+            "msr s3_0_c12_c12_5, {one}", // ICC_SRE_EL1
+            "isb",
+            "msr s3_0_c4_c6_0, {all}",   // ICC_PMR_EL1
+            "msr s3_0_c12_c12_7, {one}", // ICC_IGRPEN1_EL1
+            "isb",
+            one = in(reg) 1u64,
+            all = in(reg) 0xffu64,
+        );
+    }
+    ALARM.store(
+        (counter_frequency() * microseconds / 1_000_000).max(1),
+        Relaxed,
+    );
+}
+
+/// The emulator needs a moment until the timer that has run out becomes an interrupt.
+fn wait_for_alarm_at_once() {
+    if ALARM.load(Relaxed) != 1 {
+        return;
+    }
+    let late = counter() + counter_frequency();
+    let mut pending = 0u64;
+    while pending & 0xc0 == 0 {
+        assert!(counter() < late, "the timer gives no interrupt");
+        // SAFETY: reads which interrupts are waiting.
+        unsafe { asm!("mrs {}, isr_el1", out(reg) pending) };
+    }
+}
+
+fn stop_alarm() {
+    // SAFETY: the timer is off by default here, see `system_registers`.
+    unsafe { asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 2u64) };
 }
 
 /// Where the second core starts, with the MMU off as here. The crate `aarch64-rt` has such an entry

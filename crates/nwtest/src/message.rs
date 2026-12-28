@@ -8,7 +8,8 @@
 //! ret_origin change; nothing changes in the page after it; no new value is now a secure address.
 //!
 //! OP-TEE asks for services of the normal world during a call. `finish` answers them, so that the same
-//! tests run there. A Verusty that asks for one fails.
+//! tests run there. Verusty asks for nothing here, since only one call runs and nothing interrupts it. The calls in
+//! session.rs are different.
 use crate::console::println;
 use crate::framework::{TestError, TestResult};
 use crate::smc::{self, call, leaks, Answer};
@@ -36,6 +37,8 @@ pub const GOOD_LIST: u64 = 0x501f_0000;
 pub const DATA: u64 = 0x5020_0000;
 pub const GOOD_DATA: u64 = 0x502f_0000;
 const RPC: u64 = 0x5030_0000;
+/// Copies of the pages at WAITING, to see what a step has changed there.
+pub const COPIES: u64 = 0x5040_0000;
 pub const SHARED: u64 = 0x5050_0000;
 /// 64 MB that are registered but never touched.
 pub const BIG: u64 = 0x5800_0000;
@@ -73,16 +76,28 @@ pub const CMD_UNREGISTER: u32 = 5;
 /// A value, marked as describing the session.
 pub const ATTR_SESSION: u64 = 0x101;
 pub const ATTR_VALUE_IN: u64 = 0x1;
+pub const ATTR_VALUE_OUT: u64 = 0x2;
+pub const ATTR_VALUE_INOUT: u64 = 0x3;
 pub const ATTR_RMEM_IN: u64 = 0x5;
 pub const ATTR_RMEM_OUT: u64 = 0x6;
+pub const ATTR_RMEM_INOUT: u64 = 0x7;
+/// Memory by its address. Only NULL can be named like this.
+pub const ATTR_TMEM_IN: u64 = 0x9;
+pub const ATTR_TMEM_OUT: u64 = 0xa;
 pub const ATTR_PAGE_LIST: u64 = 0x20a;
 
 pub const SUCCESS: u32 = 0;
 pub const BAD_PARAMETERS: u32 = 0xffff_0006;
 pub const ITEM_NOT_FOUND: u32 = 0xffff_0008;
 pub const OUT_OF_MEMORY: u32 = 0xffff_000c;
-const NOT_SUPPORTED: u32 = 0xffff_000a;
-const ORIGIN_TEE: u32 = 3;
+pub const NOT_SUPPORTED: u32 = 0xffff_000a;
+pub const BUSY: u32 = 0xffff_000d;
+pub const SECURITY: u32 = 0xffff_000f;
+pub const ACCESS_DENIED: u32 = 0xffff_0001;
+pub const SHORT_BUFFER: u32 = 0xffff_0010;
+pub const TARGET_DEAD: u32 = 0xffff_3024;
+pub const ORIGIN_TEE: u32 = 3;
+pub const ORIGIN_TA: u32 = 4;
 /// In `ret` before the call, so that an answer that was never written is noticed.
 pub const UNTOUCHED: u32 = 0xdddd_dddd;
 const UNTOUCHED_ORIGIN: u32 = 0xcccc_cccc;
@@ -131,6 +146,21 @@ impl Message {
             CMD_OPEN,
             &[[ATTR_SESSION, half(0), half(8), 0], [ATTR_SESSION, 0, 0, 0]],
         )
+    }
+
+    pub fn invoke(session: u32, func: u32, params: &[[u64; 4]]) -> Self {
+        Message {
+            func,
+            session,
+            ..Self::new(CMD_INVOKE, params)
+        }
+    }
+
+    pub fn close(session: u32) -> Self {
+        Message {
+            session,
+            ..Self::new(CMD_CLOSE, &[])
+        }
     }
 
     /// Writes the message at `at`, and a pattern into the rest of its page and of the next one.
@@ -185,6 +215,20 @@ pub enum Got {
     Refused(u32),
     /// The SMC returned OK, and this is `ret` in the message.
     Done(u32),
+    /// The same, and it is the TA that says so. Until stage 2 nothing says that.
+    Said(u32),
+}
+
+impl Got {
+    /// From a message whose call returned OK.
+    pub fn read(at: u64) -> Got {
+        let ret = read32(at + 20);
+        if read32(at + 24) == ORIGIN_TA {
+            Said(ret)
+        } else {
+            Done(ret)
+        }
+    }
 }
 
 impl Display for Got {
@@ -192,6 +236,7 @@ impl Display for Got {
         match self {
             Got::Refused(w0) => write!(f, "refused with {w0:#x}"),
             Got::Done(ret) => write!(f, "done with {ret:#x}"),
+            Got::Said(ret) => write!(f, "{ret:#x} from the TA"),
         }
     }
 }
@@ -420,6 +465,9 @@ pub fn send(way: Way, at: u64) -> Got {
     }
     // OP-TEE leaves the origin alone after registering, and a TA of its own can be one.
     let origin = low(new[3]);
+    if STAGE2 && origin == ORIGIN_TA && matches!(cmd, CMD_OPEN | CMD_INVOKE) {
+        return Got::Said(ret);
+    }
     if origin != ORIGIN_TEE && (VERUSTY || (cmd <= CMD_CANCEL && ret != SUCCESS)) {
         smc::violation(fid(&a), format_args!("ret_origin is {origin:#x}"));
     }
@@ -442,7 +490,7 @@ pub enum OpTee {
     /// It depends on its configuration. Only shown.
     Any,
 }
-pub use Got::{Done, Refused};
+pub use Got::{Done, Refused, Said};
 pub use OpTee::{Any, Is, Same};
 
 /// Compares. For OP-TEE, the differences from Verusty are shown.
@@ -480,21 +528,30 @@ pub fn case(
 pub const DEVICE_PTA: [u8; 16] = [
     0x70, 0x11, 0xa6, 0x88, 0xdd, 0xde, 0x40, 0x53, 0xa5, 0xa9, 0x7b, 0x3c, 0x4d, 0xdf, 0x13, 0xb8,
 ];
+/// The test TA of Verusty, bd109f21-175f-439b-a758-04ff04d4a284, see docs/TA.md.
+pub const TEST_TA: [u8; 16] = [
+    0xbd, 0x10, 0x9f, 0x21, 0x17, 0x5f, 0x43, 0x9b, 0xa7, 0x58, 0x04, 0xff, 0x04, 0xd4, 0xa2, 0x84,
+];
 pub const GOOD_COOKIE: u64 = 0x600d_c001_0000_0001;
 
 pub fn close(session: u32) -> TestResult {
-    let mut m = Message::new(CMD_CLOSE, &[]);
-    m.session = session;
+    // A TA is only entered with room for a request, see `Way`.
+    let way = if STAGE2 { Way::RpcArg } else { Way::Arg };
     judge(
         &"close a session",
-        put_and_send(Way::Arg, GOOD, &m),
+        put_and_send(way, GOOD, &Message::close(session)),
         Done(SUCCESS),
         Same,
     )
 }
 
-/// Opens a session with the device PTA and closes it again, if there is a PTA.
+/// Opens a session with the device PTA and closes it again, if there is a PTA. At stage 2 the same with the test TA.
 pub fn good_open(way: Way) -> TestResult {
+    if STAGE2 {
+        let got = put_and_send(Way::RpcArg, GOOD, &Message::open(TEST_TA));
+        judge(&"open the test TA", got, Said(SUCCESS), Same)?;
+        return close(read32(GOOD + 8));
+    }
     let got = put_and_send(way, GOOD, &Message::open(DEVICE_PTA));
     if STAGE1 {
         return judge(&"open the device PTA", got, Done(ITEM_NOT_FOUND), Same);

@@ -29,21 +29,22 @@ macro_rules! check {
 }
 pub(crate) use check;
 
-pub fn run_all(list: &[Test]) {
+pub fn run_all() {
+    let list = || tests::TESTS.iter().copied().flatten();
     let expect = tests::EXPECT;
     // TF-A may have left the cursor in the middle of a line.
     println!("");
     println!(
         "nwtest: begin expect={expect} tests={} seed={:#x}",
-        list.len(),
+        list().count(),
         tests::SEED
     );
     // The runner compares this list with the results, so a test that vanishes is noticed.
-    for t in list {
+    for t in list() {
         println!("nwtest: list {}", t.name);
     }
     let (mut passed, mut failed, mut ignored) = (0, 0, 0);
-    for t in list {
+    for t in list() {
         let violations = smc::violations();
         let mut result = (t.run)();
         // Every call checks the registers, so any test can find a broken one.

@@ -338,13 +338,26 @@ dependencies = [
  "dtoolkit",
  "spin",
  "verusty-adapter",
+ "verusty-calls",
+ "verusty-space",
 ]
 
 [[package]]
 name = "verusty-adapter"
 version = "0.1.0"
 dependencies = [
+ "verusty-calls",
  "verusty-core",
+ "verusty-space",
+ "vstd",
+]
+
+[[package]]
+name = "verusty-calls"
+version = "0.1.0"
+dependencies = [
+ "verusty-core",
+ "verusty-space",
  "vstd",
 ]
 
@@ -354,6 +367,18 @@ version = "0.1.0"
 dependencies = [
  "vstd",
 ]
+
+[[package]]
+name = "verusty-space"
+version = "0.1.0"
+dependencies = [
+ "aarch64-paging",
+ "vstd",
+]
+
+[[package]]
+name = "verusty-user"
+version = "0.1.0"
 
 [[package]]
 name = "vstd"

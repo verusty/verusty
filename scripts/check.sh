@@ -53,9 +53,12 @@ lints() {
     step "format" cargo fmt --all --check -- --color never || bad=1
     step "clippy, image" cargo clippy --locked -p verusty --target $target -- -D warnings || bad=1
     step "clippy, image, release" cargo clippy --locked -p verusty --target $target --release -- -D warnings || bad=1
+    step "clippy, programs for S-EL0" cargo clippy --locked -p verusty-user --target $target -- -D warnings || bad=1
     step "clippy, nwtest for OP-TEE" cargo clippy --locked -p nwtest --target $target -- -D warnings || bad=1
     step "clippy, nwtest for stage 1" cargo clippy --locked -p nwtest --target $target --features expect-stage1 -- -D warnings || bad=1
+    step "clippy, nwtest for stage 2" cargo clippy --locked -p nwtest --target $target --features expect-stage2 -- -D warnings || bad=1
     step "self-test of test-nw.py" scripts/test-nw.py --self-test || bad=1
+    step "self-test of pack.py" scripts/pack.py --self-test || bad=1
     step "self-test of run-qemu.py" scripts/run-qemu.py --self-test || bad=1
     return $bad
 }
@@ -70,10 +73,18 @@ guests() {
     step "build, $profile" cargo build --locked -p verusty --target $target $flag || return 1
     step "image files, $profile" scripts/mkimage.py "$elf" "$images" || return 1
     step "normal-world tests, $profile" \
-        scripts/test-nw.py --expect stage1 --bl32-dir "$images" --profile "$profile" || bad=1
+        scripts/test-nw.py --expect stage2 --bl32-dir "$images" --profile "$profile" || bad=1
     # On one core. Then with two, which it switches off and on, and with a reboot in between.
     step "Linux with one core, $profile" scripts/run-qemu.py "$elf" --rebind || bad=1
     step "Linux boot and power cycle, $profile" scripts/run-qemu.py "$elf" --power-cycle || bad=1
+    # A program in Linux uses the test TA. On one core calls can only take turns, on two they meet.
+    step "client on two cores, $profile" scripts/run-qemu.py "$elf" --client --smp 2 || bad=1
+    if [ "$profile" = release ]; then
+        step "client on one core, $profile" scripts/run-qemu.py "$elf" --client || bad=1
+        # Linux at EL2, as on machines where it can use KVM.
+        step "client with Linux at EL2, $profile" scripts/run-qemu.py "$elf" --client --el2 --smp 2 || bad=1
+        step "times of calls, $profile" scripts/run-qemu.py "$elf" --measure || bad=1
+    fi
     return $bad
 }
 

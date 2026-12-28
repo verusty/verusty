@@ -4,7 +4,7 @@
 //! - x18 to x30, SP_EL1 and SP_EL0: preserved in every version of the calling convention.
 //! - x4 to x17: preserved unless they hold results, since version 1.1. TF-A reports 1.5, and
 //!   optee_smc.h returns results in a0 to a3 only and calls a4 to a7 preserved.
-//! - v0 to v31, FPCR, FPSR: all of them, not only the low halves of v8 to v15 that a C function
+//! - z0 to z31, p0 to p15, FFR, FPCR, FPSR: all of them, not only the low halves of v8 to v15 that a C function
 //!   preserves. Linux keeps user state in them during a call.
 //! - the timers, the pointer authentication keys and some other system registers: see arch.rs.
 //!
@@ -13,7 +13,7 @@
 //! recorded. Verusty sets every register without a meaning to zero, so there any other bit is an error.
 use crate::arch::{self, After, Regs, SYSTEM_NAMES};
 use crate::console::println;
-use crate::tests::{meaningful_results, VERUSTY};
+use crate::tests::{meaningful_results, RPC_COMMAND, RPC_INTERRUPT, STAGE2, VERUSTY};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -75,6 +75,13 @@ pub fn reaches_bl32(fid: u64) -> bool {
     (50..=63).contains(&owner) && !(fast && fid & 0xfe_0000 != 0)
 }
 
+/// Bit n: xn may hold a result, in its low half. The convention is the 32-bit one, so the upper half never does.
+fn result_registers(fid: u64, w0: u32) -> u32 {
+    // The ticket, if a call was suspended.
+    let ticket = STAGE2 && fid & 1 << 31 == 0 && matches!(w0, RPC_INTERRUPT | RPC_COMMAND);
+    ((1 << meaningful_results(fid)) - 1) | ((ticket as u32) << 3)
+}
+
 /// Calls `fid` with x1.. from `args`; all other registers hold patterns.
 pub fn call(fid: u64, args: &[u64]) -> Answer {
     let call = CALLS.fetch_add(1, Relaxed);
@@ -85,19 +92,24 @@ pub fn call(fid: u64, args: &[u64]) -> Answer {
     before.x[0] = fid;
     before.x[1..=args.len()].copy_from_slice(args);
     before.sp_el0 = pattern(31, call);
-    for (n, v) in before.v.iter_mut().enumerate() {
-        *v = [pattern(32 + n as u32, call), pattern(64 + n as u32, call)];
-    }
     // Rounding mode and sticky flags: writable, and harmless for a program without floats.
     before.fpcr = 0x00c0_0000;
     before.fpsr = 0x1f;
 
     let After {
         regs: after,
+        z_changed,
+        p_changed,
+        ffr_changed,
         sp_kept,
         system_before,
         system,
-    } = arch::smc(&before, |n| pattern(96 + n, call));
+    } = arch::smc(
+        &before,
+        |n| pattern(96 + n, call),
+        // Distinct as well, and with bits in every byte.
+        |n| (n as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ pattern(0, call),
+    );
     let answer = Answer { before, after };
     let changed = answer.changed();
     CHANGED.fetch_or(changed, Relaxed);
@@ -115,8 +127,7 @@ pub fn call(fid: u64, args: &[u64]) -> Answer {
             violation(fid, format_args!("leak, x{n} is {x:#x}, a secure address"));
         }
         if VERUSTY && reaches_bl32(fid) {
-            // The convention is the 32-bit one, so the upper half never means anything.
-            let allowed = if n < meaningful_results(fid) {
+            let allowed = if result_registers(fid, after.x[0] as u32) & 1 << n != 0 {
                 0xffff_ffff
             } else {
                 0
@@ -135,10 +146,11 @@ pub fn call(fid: u64, args: &[u64]) -> Answer {
     if after.sp_el0 != before.sp_el0 {
         violation(fid, format_args!("SP_EL0 is {:#x}", after.sp_el0));
     }
-    for n in 0..32 {
-        if after.v[n] != before.v[n] {
-            violation(fid, format_args!("v{n} is {:x?}", after.v[n]));
-        }
+    if z_changed != 0 || p_changed != 0 || ffr_changed {
+        violation(
+            fid,
+            format_args!("changed: z registers {z_changed:#x}, p registers {p_changed:#x}, FFR {ffr_changed}"),
+        );
     }
     if (after.fpcr, after.fpsr) != (before.fpcr, before.fpsr) {
         violation(

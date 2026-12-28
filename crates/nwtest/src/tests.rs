@@ -1,28 +1,45 @@
 //! The tests. Each has an expectation for OP-TEE and for Verusty. Those that send
-//! messages are in hostile.rs.
+//! messages are in hostile.rs, and those with a TA in session.rs.
 //!
 //! What OP-TEE does is taken from its interface file optee_smc.h, with one exception: to an unknown
 //! yielding call OP-TEE answers EBADCMD, where that file and the convention ask for UNKNOWN.
 use crate::console::{print, println};
 use crate::framework::{check, Test, TestResult};
 use crate::hostile::*;
+use crate::session::*;
 use crate::smc::{self, call};
 use core::cell::UnsafeCell;
 
 /// Stage 1 has the fast calls, and registers memory, but runs no TA.
 pub const STAGE1: bool = cfg!(feature = "expect-stage1");
-pub const VERUSTY: bool = STAGE1;
-pub const EXPECT: &str = if STAGE1 { "stage1" } else { "optee" };
+/// Stage 2 runs the test TA. docs/TA.md says what it does.
+pub const STAGE2: bool = cfg!(feature = "expect-stage2");
+pub const VERUSTY: bool = STAGE1 || STAGE2;
+pub const EXPECT: &str = if STAGE1 {
+    "stage1"
+} else if STAGE2 {
+    "stage2"
+} else {
+    "optee"
+};
 /// Fixed, so that a failure can be repeated.
 pub const SEED: u64 = 0x5645_5255_5354_5931;
 const RANDOM_CALLS: u32 = 4096;
 
 macro_rules! tests {
-    ($($name:ident),* $(,)?) => {
-        pub static TESTS: &[Test] = &[$(Test { name: stringify!($name), run: $name }),*];
+    ($list:ident: $($name:ident),* $(,)?) => {
+        static $list: &[Test] = &[$(Test { name: stringify!($name), run: $name }),*];
     };
 }
-tests![
+/// In the order in which they run. Without a TA there are no sessions.
+pub static TESTS: &[&[Test]] = if STAGE1 {
+    &[CALLS, REPORT]
+} else if STAGE2 {
+    &[CALLS, SESSIONS, SESSIONS_OF_VERUSTY, REPORT]
+} else {
+    &[CALLS, SESSIONS, REPORT]
+};
+tests![CALLS:
     psci_version,
     smccc_version,
     api_uid,
@@ -67,13 +84,44 @@ tests![
     race_message,
     race_page_list,
     race_two_callers,
-    register_report,
 ];
+tests![SESSIONS:
+    session_open_use_close,
+    guessed_sessions,
+    memory_for_a_ta,
+    interrupted_call,
+    forged_tickets,
+    answers_to_requests,
+    waiter_without_wake_up,
+    close_during_a_call,
+    all_threads_suspended,
+    race_for_a_ticket,
+    race_two_clients,
+    calls_beside_a_ta,
+];
+tests![SESSIONS_OF_VERUSTY:
+    ta_without_room_for_a_request,
+    bad_parameters_for_a_ta,
+    used_tickets,
+    memory_in_use,
+    message_changes_during_a_call,
+    more_sessions_than_room,
+    crash_with_others_waiting,
+    random_commands,
+    race_parameters,
+    text_of_a_ta,
+    system_instructions,
+];
+tests![REPORT: register_report];
 
 pub const UNKNOWN: u32 = 0xffff_ffff;
 pub const OK: u32 = 0;
 pub const ETHREAD_LIMIT: u32 = 1;
 pub const ERESUME: u32 = 3;
+/// An interrupt of the normal world has stopped the call.
+pub const RPC_INTERRUPT: u32 = 0xffff_0004;
+/// The second message says what the call wants from the normal world.
+pub const RPC_COMMAND: u32 = 0xffff_0005;
 pub const EBADADDR: u32 = 4;
 pub const EBADCMD: u32 = 5;
 const ENOTAVAIL: u32 = 7;
@@ -154,9 +202,10 @@ pub fn meaningful_results(fid: u64) -> usize {
     }
 }
 
-/// The exact answer of stage 1 to a fast call, see docs/ADAPTER.md.
-fn stage1_fast(fid: u64, a1: u64) -> [u32; 4] {
-    const CAPABILITIES: u32 = 0x44;
+/// The exact answer of Verusty to a fast call, see docs/ADAPTER.md.
+fn exact_fast(fid: u64, a1: u64) -> [u32; 4] {
+    // NULL as a parameter only makes sense with a TA.
+    const CAPABILITIES: u32 = if STAGE1 { 0x44 } else { 0x54 };
     match seen_by_bl32(fid) {
         CALLS_COUNT => [13, 0, 0, 0],
         CALLS_UID => [0x384f_b3e0, 0xe7f8_11e3, 0xaf63_0002, 0xa5d5_c51b],
@@ -172,12 +221,12 @@ fn stage1_fast(fid: u64, a1: u64) -> [u32; 4] {
     }
 }
 
-/// Checks w0, and with OP-TEE also w1.. ; stage 1 has an exact answer to each fast call.
+/// Checks w0, and with OP-TEE also w1.. ; Verusty has an exact answer to each fast call.
 fn expect(fid: u64, args: &[u64], optee: &[u32]) -> TestResult {
     let a = call(fid, args);
-    let exact = stage1_fast(fid, args.first().copied().unwrap_or(0));
-    let stage1 = STAGE1 && fid & FAST != 0 && smc::reaches_bl32(fid);
-    let want = if stage1 { &exact } else { optee };
+    let exact = exact_fast(fid, args.first().copied().unwrap_or(0));
+    let known = VERUSTY && fid & FAST != 0 && smc::reaches_bl32(fid);
+    let want = if known { &exact } else { optee };
     for (n, &want) in want.iter().enumerate() {
         check!(
             a.w(n) == want,
@@ -219,7 +268,7 @@ fn api_revision() -> TestResult {
 }
 
 fn api_call_count() -> TestResult {
-    if STAGE1 {
+    if VERUSTY {
         return expect(CALLS_COUNT, &[], &[]);
     }
     let n = call(CALLS_COUNT, &[]).w(0);
@@ -237,7 +286,7 @@ fn os_uuid() -> TestResult {
 
 /// The number belongs to the image under test, so only its form is checked.
 fn os_revision() -> TestResult {
-    if STAGE1 {
+    if VERUSTY {
         return expect(GET_OS_REVISION, &[], &[]);
     }
     let a = call(GET_OS_REVISION, &[]);
@@ -258,7 +307,7 @@ fn exchange_capabilities() -> TestResult {
     const ALL_KNOWN: u32 = (1 << 10) - 1;
     // Bit 0, "one processor", is the only capability that the normal world can have.
     for nsec in [0, 1] {
-        if STAGE1 {
+        if VERUSTY {
             expect(EXCHANGE_CAPABILITIES, &[nsec], &[])?;
             // Only the low half counts.
             expect(EXCHANGE_CAPABILITIES, &[nsec | 0xdead_beef << 32], &[])?;
@@ -285,7 +334,7 @@ fn exchange_capabilities_refuses_unknown() -> TestResult {
 }
 
 fn thread_count() -> TestResult {
-    if STAGE1 {
+    if VERUSTY {
         return expect(GET_THREAD_COUNT, &[], &[]);
     }
     let a = call(GET_THREAD_COUNT, &[]);
@@ -626,8 +675,8 @@ fn random_calls() -> TestResult {
         let a = call(fid, &args);
         let w0 = a.w(0);
         done += 1;
-        let exact = stage1_fast(fid, args[0]);
-        let bad = if STAGE1 && fid & FAST != 0 && smc::reaches_bl32(fid) {
+        let exact = exact_fast(fid, args[0]);
+        let bad = if VERUSTY && fid & FAST != 0 && smc::reaches_bl32(fid) {
             (0..4).any(|n| a.w(n) != exact[n])
         } else {
             predict(fid).is_some_and(|want| w0 != want)
