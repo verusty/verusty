@@ -1,4 +1,4 @@
-# Verusty
+# <img src="docs/logo.svg" height="30" alt=""> Verusty
 
 A TEE operating system for Arm TrustZone in Rust, to be verified with [Verus](https://github.com/verus-lang/verus).
 
